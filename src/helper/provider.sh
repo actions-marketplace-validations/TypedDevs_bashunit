@@ -18,13 +18,13 @@ function bashunit::helper::_read_short_provider_script() {
 }
 
 #
-# Resolves a script path, applying the issue #529 working-dir fallback.
+# Resolves a script path, applying the working-dir fallback.
 # Writes the resolved path into _BASHUNIT_PROVIDER_RESOLVED_OUT (empty if unreadable).
 #
 _BASHUNIT_PROVIDER_RESOLVED_OUT=""
 function bashunit::helper::_resolve_provider_script() {
   local script=$1
-  # Handle directory changes in set_up_before_script (issue #529)
+  # Handle directory changes in set_up_before_script
   if [ ! -f "$script" ] && [ -n "${BASHUNIT_WORKING_DIR:-}" ]; then
     script="$BASHUNIT_WORKING_DIR/$script"
   fi
@@ -35,6 +35,25 @@ function bashunit::helper::_resolve_provider_script() {
   _BASHUNIT_PROVIDER_RESOLVED_OUT=$script
 }
 
+
+# Provider map for the most recently scanned script. Scanning a file once and
+# caching the test-function -> provider-function pairs replaces a per-test
+# grep+sed fork with a pure-bash lookup on the hot path.
+_BASHUNIT_PROVIDER_MAP_SCRIPT=""
+_BASHUNIT_PROVIDER_MAP_FNS=()
+_BASHUNIT_PROVIDER_MAP_PROVIDERS=()
+_BASHUNIT_PROVIDER_FN_OUT=""
+# Set true when the scanned file carries the "# bashunit: no-parallel-tests"
+# opt-out; detected in the same awk pass to avoid a per-file grep fork.
+_BASHUNIT_PROVIDER_MAP_NO_PARALLEL=false
+# The same for "# bashunit: errexit".
+_BASHUNIT_PROVIDER_MAP_ERREXIT=false
+# Every function the scanned file defines at column 0, space-separated, and
+# whether the file could also define one out of the scan's sight. The header
+# counts a file's tests from these instead of sourcing it a second time and
+# re-running its providers.
+_BASHUNIT_PROVIDER_MAP_TEST_FNS=""
+_BASHUNIT_PROVIDER_MAP_DYNAMIC=false
 
 #
 # Scans provider pairs, annotations and test discovery metadata for the current script.
@@ -53,7 +72,7 @@ function bashunit::helper::build_provider_map() {
     _BASHUNIT_PROVIDER_MAP_INDEXED=false
     _BASHUNIT_PROVIDER_MAP_FNS=()
     _BASHUNIT_PROVIDER_MAP_PROVIDERS=()
-    _BASHUNIT_PROVIDER_MAP_NO_PARALLEL=false
+    _BASHUNIT_PROVIDER_MAP_NO_PARALLEL=false _BASHUNIT_PROVIDER_MAP_ERREXIT=false
     bashunit::helper::annotations_reset
     return
   fi
@@ -100,7 +119,7 @@ function bashunit::helper::build_provider_map() {
   _BASHUNIT_PROVIDER_MAP_INDEXED=false
   _BASHUNIT_PROVIDER_MAP_FNS=()
   _BASHUNIT_PROVIDER_MAP_PROVIDERS=()
-  _BASHUNIT_PROVIDER_MAP_NO_PARALLEL=false
+  _BASHUNIT_PROVIDER_MAP_NO_PARALLEL=false _BASHUNIT_PROVIDER_MAP_ERREXIT=false
   _BASHUNIT_PROVIDER_MAP_TEST_FNS=""
   _BASHUNIT_PROVIDER_MAP_DYNAMIC=false
 
@@ -115,8 +134,12 @@ function bashunit::helper::build_provider_map() {
       before_content=$_BASHUNIT_PROVIDER_SHORT_CONTENT_OUT
       can_cache=true
     fi
-    local awk_program='
-    /^# bashunit: no-parallel-tests/ { no_parallel = 1; next }
+    local awk_program="$_BASHUNIT_HELPER_AWK_DEFINED_NAME"'
+    /^#[[:space:]]*bashunit:[[:space:]]*(no-parallel-tests|errexit)([[:space:],]|$)/ {
+      if (/no-parallel-tests/) { no_parallel = 1 }
+      if (/[[:space:],:]errexit([[:space:],]|$)/) { errexit = 1 }
+      next
+    }
     /^[[:space:]]*#[[:space:]]*@?data_provider[[:space:]]+/ {
       p = $0
       sub(/^[[:space:]]*#[[:space:]]*@?data_provider[[:space:]]+/, "", p)
@@ -150,13 +173,8 @@ function bashunit::helper::build_provider_map() {
     # Any other comment keeps the block open, the same rule @tag follows.
     /^[[:space:]]*#/ { next }
     {
-      is_fn = match($0, /^[[:space:]]*function[[:space:]]+[A-Za-z_][A-Za-z0-9_:]*[[:space:]]*(\(\)|\{|#|\(|$)/) ||
-              match($0, /^[[:space:]]*[A-Za-z_][A-Za-z0-9_:]*[[:space:]]*\(\)/)
-      if (is_fn) {
-        fn = $0
-        sub(/^[[:space:]]*(function[[:space:]]+)?/, "", fn)
-        sub(/[[:space:]({#].*/, "", fn)
-      }
+      fn = defined_name($0)
+      is_fn = (fn != "")
 
       # A definition at column 0 is one this scan can be sure the file defines
       # unconditionally, which is what lets the header count without sourcing.
@@ -213,9 +231,9 @@ function bashunit::helper::build_provider_map() {
       if (is_fn && (a_timeout != "" || a_retry != "" || a_skip != "")) {
         # Tab is an IFS whitespace character, so `read` collapses a run of them
         # and an empty interior field would shift every later one. Absent
-        # values therefore travel as a sentinel; the reason is last and may be
-        # empty.
-        printf "@@annot@@\t%s\t%s\t%s\t%s\t%s\n", fn,
+        # values therefore travel as a sentinel. The reason is free text, and
+        # `read` can take a line end for a part of its last letter, hence the "_".
+        printf "@@annot@@\t%s\t%s\t%s\t%s\t%s_\n", fn,
           (a_timeout == "" ? "@@none@@" : a_timeout),
           (a_retry == "" ? "@@none@@" : a_retry),
           (a_skip == "" ? "0" : a_skip), a_reason
@@ -229,49 +247,45 @@ function bashunit::helper::build_provider_map() {
     }
     END {
       printf "@@no_parallel@@\t%d\n", no_parallel
+      if (errexit) { printf "@@errexit@@\t1\n" }
       if (dynamic) { printf "@@dynamic@@\t1\n" }
       else { printf "@@testfns@@\t%s\n", top_level_fns }
     }
   '
     if [ "$can_cache" = true ]; then
       # The scanner must see the same bytes the cache later validates.
-      scan_rows=$(awk "$awk_program" 2>/dev/null <<<"$before_content") || can_cache=false
-    else
-      scan_rows=$(awk "$awk_program" "$script" 2>/dev/null)
+      scan_rows=$("$AWK" "$awk_program" 2>/dev/null <<<"$before_content") || can_cache=false
     fi
     if [ "$can_cache" = true ]; then
       index=${#_BASHUNIT_PROVIDER_HEADER_CACHE_PATHS[@]}
       _BASHUNIT_PROVIDER_HEADER_CACHE_PATHS[index]="$script"
       _BASHUNIT_PROVIDER_HEADER_CACHE_CONTENTS[index]="$before_content"
       _BASHUNIT_PROVIDER_HEADER_CACHE_ROWS[index]="$scan_rows"
+    else
+      bashunit::helper::scan_script "$awk_program" "$script" && scan_rows=$_BASHUNIT_HELPER_SCAN_OUT
     fi
   fi
 
   # A here-string avoids the descriptor leak from process substitution on Bash 3.
   while IFS=$'\t' read -r fn provider annot_timeout annot_retry annot_skip annot_reason; do
-    [ -z "$fn" ] && continue
-    if [ "$fn" = "@@no_parallel@@" ]; then
-      [ "$provider" = "1" ] && _BASHUNIT_PROVIDER_MAP_NO_PARALLEL=true
-      continue
-    fi
-    if [ "$fn" = "@@testfns@@" ]; then
-      _BASHUNIT_PROVIDER_MAP_TEST_FNS="$provider"
-      continue
-    fi
-    if [ "$fn" = "@@dynamic@@" ]; then
-      _BASHUNIT_PROVIDER_MAP_DYNAMIC=true
-      continue
-    fi
-    if [ "$fn" = "@@annot@@" ]; then
+    case "$fn" in
+    '') ;;
+    @@no_parallel@@) [ "$provider" != 1 ] || _BASHUNIT_PROVIDER_MAP_NO_PARALLEL=true ;;
+    @@errexit@@) _BASHUNIT_PROVIDER_MAP_ERREXIT=true ;;
+    @@testfns@@) _BASHUNIT_PROVIDER_MAP_TEST_FNS="$provider" ;;
+    @@dynamic@@) _BASHUNIT_PROVIDER_MAP_DYNAMIC=true ;;
+    @@annot@@)
       [ "$annot_timeout" = "@@none@@" ] && annot_timeout=""
       [ "$annot_retry" = "@@none@@" ] && annot_retry=""
       bashunit::helper::annotations_record \
-        "$provider" "$annot_timeout" "$annot_retry" "$annot_skip" "$annot_reason"
-      continue
-    fi
-    _BASHUNIT_PROVIDER_MAP_FNS[count]="$fn"
-    _BASHUNIT_PROVIDER_MAP_PROVIDERS[count]="$provider"
-    count=$((count + 1))
+        "$provider" "$annot_timeout" "$annot_retry" "$annot_skip" "${annot_reason%_}"
+      ;;
+    *)
+      _BASHUNIT_PROVIDER_MAP_FNS[count]="$fn"
+      _BASHUNIT_PROVIDER_MAP_PROVIDERS[count]="$provider"
+      count=$((count + 1))
+      ;;
+    esac
   done <<<"$scan_rows"
 
   if bashunit::helper::metadata_index_build PROVIDER \
@@ -310,14 +324,19 @@ function bashunit::helper::provider_for_function() {
 }
 
 
-function bashunit::helper::get_provider_data() {
-  local function_name="$1"
-  local script="$2"
-
-  bashunit::helper::build_provider_map "$script"
-  bashunit::helper::provider_for_function "$function_name"
-
-  if [ -n "$_BASHUNIT_PROVIDER_FN_OUT" ]; then
-    bashunit::helper::execute_function_if_exists "$_BASHUNIT_PROVIDER_FN_OUT"
-  fi
+# Splits the output of a provider into provider_data and provider_data_count of the caller,
+# without empty rows and without spaces around a row.
+# Arguments: $1 - the output
+function bashunit::helper::split_provider_rows() {
+  [ "$_BASHUNIT_BASH_READ_JOINS_LINES" = false ] || local LC_ALL=C
+  local line
+  # shellcheck disable=SC2034 # the caller reads it
+  provider_data=()
+  provider_data_count=0
+  while IFS=" " read -r line; do
+    [ -z "$line" ] && continue
+    # shellcheck disable=SC2034 # the caller reads it
+    provider_data[provider_data_count]="$line"
+    provider_data_count=$((provider_data_count + 1))
+  done <<<"$1"
 }

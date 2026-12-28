@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 
 function bashunit::parallel::mark_stop_on_failure() {
-  touch "$TEMP_FILE_PARALLEL_STOP_ON_FAILURE"
+  : >>"$TEMP_FILE_PARALLEL_STOP_ON_FAILURE"
 }
 
 function bashunit::parallel::must_stop_on_failure() {
@@ -11,14 +11,14 @@ function bashunit::parallel::must_stop_on_failure() {
 function bashunit::parallel::cleanup() {
   local target="$TEMP_DIR_PARALLEL_TEST_SUITE"
   # Same anchoring as cleanup_run_output_dir: the per-OS parent is shared
-  # between concurrent runs, so an empty token must not resolve to it (#1165).
+  # between concurrent runs, so an empty token must not resolve to it.
   # A trailing slash is what an empty token leaves, and it would otherwise
   # satisfy the pattern below via the parent segment; drop it so such a path
   # falls through to the refusal.
   target="${target%/}"
   case "$target" in
   */bashunit/parallel/*/?*)
-    rm -rf "$target"
+    bashunit::dependencies::run rm -rf "$target"
     return 0
     ;;
   *)
@@ -30,18 +30,20 @@ function bashunit::parallel::cleanup() {
 
 function bashunit::parallel::init() {
   bashunit::parallel::cleanup
-  mkdir -p "$TEMP_DIR_PARALLEL_TEST_SUITE"
+  bashunit::dependencies::run mkdir -p "$TEMP_DIR_PARALLEL_TEST_SUITE"
 }
 
 # Cached result of resolve_enabled ("true"/"false"); empty until resolved.
 _BASHUNIT_PARALLEL_ENABLED=""
+# Where dd is, for print_in_one_piece. Only looked up for a parallel run, and before a test
+# file can change PATH.
+_BASHUNIT_PARALLEL_DD=""
 
-# Pure predicate: parallel requested AND running on a supported OS. No caching
+# Pure predicate: parallel requested AND running on a system that CI covers. No caching
 # or logging, so it is safe to call fresh (e.g. from unit tests).
 function bashunit::parallel::_compute_enabled() {
   bashunit::env::is_parallel_run_enabled &&
-    (bashunit::check_os::is_macos || bashunit::check_os::is_ubuntu ||
-      bashunit::check_os::is_alpine || bashunit::check_os::is_windows)
+    { bashunit::check_os::is_linux || bashunit::check_os::is_macos || bashunit::check_os::is_windows; }
 }
 
 # Resolve parallel mode once (after arg parsing) into _BASHUNIT_PARALLEL_ENABLED
@@ -50,6 +52,7 @@ function bashunit::parallel::_compute_enabled() {
 function bashunit::parallel::resolve_enabled() {
   if bashunit::parallel::_compute_enabled; then
     _BASHUNIT_PARALLEL_ENABLED=true
+    _BASHUNIT_PARALLEL_DD=$(builtin type -P dd) || true
   else
     _BASHUNIT_PARALLEL_ENABLED=false
   fi

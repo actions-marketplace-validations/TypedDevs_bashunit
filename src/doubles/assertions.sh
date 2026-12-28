@@ -3,14 +3,11 @@
 # The assert_have_been_called* family, asserting on what a spy recorded.
 
 function assert_have_been_called() {
+  bashunit::assert::should_skip && return 0
   local command=$1
   bashunit::spy::times_to_slot "$command"
   local times=$_BASHUNIT_SPY_TIMES_OUT
   local label="${2:-}"
-  if [ -z "$label" ]; then
-    bashunit::helper::normalize_test_function_name_to_slot "${FUNCNAME[1]}"
-    label=$_BASHUNIT_HELPER_NORMALIZED_OUT
-  fi
 
   if [ "$_BASHUNIT_SPY_REGISTERED_OUT" = false ]; then
     bashunit::spy::fail_unregistered "$command" "$label"
@@ -18,10 +15,7 @@ function assert_have_been_called() {
   fi
 
   if [ "$times" -eq 0 ]; then
-    bashunit::state::add_assertions_failed
-    bashunit::spy::call_log_to_slot "$command"
-    bashunit::console_results::print_failed_test "${label}" "${command}" "to have been called" "once" \
-      "" "" "$_BASHUNIT_SPY_CALL_LOG_OUT"
+    bashunit::spy::fail_with_count "$label" "$command" "to have been called" 0
     return
   fi
 
@@ -30,6 +24,7 @@ function assert_have_been_called() {
 
 
 function assert_have_been_called_with() {
+  bashunit::assert::should_skip && return 0
   local command=$1
   shift
 
@@ -47,41 +42,32 @@ function assert_have_been_called_with() {
   local expected="$*"
 
   local variable
-  bashunit::helper::normalize_variable_name_to_slot "$command"
-  variable=$_BASHUNIT_HELPER_VARNAME_OUT
+  bashunit::doubles::variable_to_slot "$command"
+  variable=$_BASHUNIT_DOUBLES_VARIABLE_OUT
   local file_var="_BASHUNIT_SPY_${variable}_PARAMS_FILE"
-  local label
-  bashunit::helper::normalize_test_function_name_to_slot "${FUNCNAME[1]}"
-  label=$_BASHUNIT_HELPER_NORMALIZED_OUT
 
   if [ -z "${!file_var-}" ]; then
-    bashunit::spy::fail_unregistered "$command" "$label"
+    bashunit::spy::fail_unregistered "$command"
     return
   fi
 
   bashunit::spy::read_call_to_slots "${!file_var-}" "$index"
-  bashunit::spy::decode_raw_to_slot "${_BASHUNIT_SPY_CALL_OUT%%$'\x1e'*}"
+  bashunit::spy::decode_raw_to_slot "$_BASHUNIT_SPY_CALL_OUT"
   local raw=$_BASHUNIT_SPY_RAW_OUT
   local total=$_BASHUNIT_SPY_CALL_TOTAL_OUT
 
   if [ "$total" -eq 0 ]; then
-    bashunit::state::add_assertions_failed
-    bashunit::console_results::print_failed_test "$label" "$command" "to have been called" "once"
+    bashunit::spy::fail_never_called_with "$command" "$expected"
     return
   fi
   if [ -n "$index" ] && { [ "$index" -lt 1 ] || [ "$index" -gt "$total" ]; }; then
-    bashunit::state::add_assertions_failed
-    bashunit::spy::call_log_to_slot "$command"
-    bashunit::console_results::print_failed_test "$label" \
-      "expected call" "at index ${index} but" "only called ${total} times" \
-      "" "" "$_BASHUNIT_SPY_CALL_LOG_OUT"
+    bashunit::spy::fail_with_count "" "$command" "to have a call number $index" "$total"
     return
   fi
 
   if [ "$expected" != "$raw" ]; then
-    bashunit::state::add_assertions_failed
     bashunit::spy::call_log_to_slot "$command"
-    bashunit::console_results::print_failed_test "$label" "$expected" "but got " "$raw" \
+    bashunit::assert::fail_with "" "$expected" "but got " "$raw" \
       "compared" "$(bashunit::spy::compared_call "$index" "$total")" \
       "$_BASHUNIT_SPY_CALL_LOG_OUT"
     return
@@ -92,6 +78,7 @@ function assert_have_been_called_with() {
 
 
 function assert_have_been_called_with_args() {
+  bashunit::assert::should_skip && return 0
   local command=$1
   shift
 
@@ -99,33 +86,25 @@ function assert_have_been_called_with_args() {
   local expected=$_BASHUNIT_SPY_SERIALIZED_OUT
 
   local variable
-  bashunit::helper::normalize_variable_name_to_slot "$command"
-  variable=$_BASHUNIT_HELPER_VARNAME_OUT
+  bashunit::doubles::variable_to_slot "$command"
+  variable=$_BASHUNIT_DOUBLES_VARIABLE_OUT
   local file_var="_BASHUNIT_SPY_${variable}_PARAMS_FILE"
-  local label
-  bashunit::helper::normalize_test_function_name_to_slot "${FUNCNAME[1]}"
-  label=$_BASHUNIT_HELPER_NORMALIZED_OUT
 
   if [ -z "${!file_var-}" ]; then
-    bashunit::spy::fail_unregistered "$command" "$label"
+    bashunit::spy::fail_unregistered "$command"
     return
   fi
 
   bashunit::spy::read_call_to_slots "${!file_var-}"
   if [ "$_BASHUNIT_SPY_CALL_TOTAL_OUT" -eq 0 ]; then
-    bashunit::state::add_assertions_failed
-    bashunit::console_results::print_failed_test "$label" "$command" "to have been called" "once"
+    bashunit::spy::fail_never_called_with "$command" "${expected//$'\x1f'/ }"
     return
   fi
-  local actual=""
-  case "$_BASHUNIT_SPY_CALL_OUT" in
-  *$'\x1e'*) actual=${_BASHUNIT_SPY_CALL_OUT#*$'\x1e'} ;;
-  esac
+  local actual=$_BASHUNIT_SPY_CALL_ARGS_OUT
 
   if [ "$expected" != "$actual" ]; then
-    bashunit::state::add_assertions_failed
     bashunit::spy::call_log_to_slot "$command" args
-    bashunit::console_results::print_failed_test "$label" \
+    bashunit::assert::fail_with "" \
       "${expected//$'\x1f'/ }" "but got " "${actual//$'\x1f'/ }" \
       "compared" "$(bashunit::spy::compared_call "" "$_BASHUNIT_SPY_CALL_TOTAL_OUT")" \
       "$_BASHUNIT_SPY_CALL_LOG_OUT"
@@ -137,20 +116,18 @@ function assert_have_been_called_with_args() {
 
 
 function assert_have_been_called_with_any() {
+  bashunit::assert::should_skip && return 0
   local command=$1
   shift
   local expected="$*"
 
   local variable
-  bashunit::helper::normalize_variable_name_to_slot "$command"
-  variable=$_BASHUNIT_HELPER_VARNAME_OUT
+  bashunit::doubles::variable_to_slot "$command"
+  variable=$_BASHUNIT_DOUBLES_VARIABLE_OUT
   local file_var="_BASHUNIT_SPY_${variable}_PARAMS_FILE"
-  local label
-  bashunit::helper::normalize_test_function_name_to_slot "${FUNCNAME[1]}"
-  label=$_BASHUNIT_HELPER_NORMALIZED_OUT
 
   if [ -z "${!file_var-}" ]; then
-    bashunit::spy::fail_unregistered "$command" "$label"
+    bashunit::spy::fail_unregistered "$command"
     return
   fi
 
@@ -158,9 +135,9 @@ function assert_have_been_called_with_any() {
   local found=false
   local line
   if [ -f "${!file_var}" ]; then
-    while IFS= read -r line; do
+    while IFS=$'\x1e' read -r line _; do
       total=$((total + 1))
-      bashunit::spy::decode_raw_to_slot "${line%%$'\x1e'*}"
+      bashunit::spy::decode_raw_to_slot "$line"
       if [ "$_BASHUNIT_SPY_RAW_OUT" = "$expected" ]; then
         found=true
         break
@@ -168,11 +145,14 @@ function assert_have_been_called_with_any() {
     done <"${!file_var}"
   fi
 
+  if [ "$total" -eq 0 ]; then
+    bashunit::spy::fail_never_called_with "$command" "$expected"
+    return
+  fi
   if [ "$found" = false ]; then
-    bashunit::state::add_assertions_failed
     bashunit::spy::call_log_to_slot "$command"
-    bashunit::console_results::print_failed_test "$label" "$expected" \
-      "not found in any of" "${total} calls" "" "" "$_BASHUNIT_SPY_CALL_LOG_OUT"
+    bashunit::assert::fail_with "" "$expected" \
+      "to be the arguments of a call to" "$command" "" "" "$_BASHUNIT_SPY_CALL_LOG_OUT"
     return
   fi
 
@@ -181,6 +161,7 @@ function assert_have_been_called_with_any() {
 
 
 function assert_have_been_called_times() {
+  bashunit::assert::should_skip && return 0
   local expected_count=$1
   local command=$2
 
@@ -198,10 +179,6 @@ function assert_have_been_called_times() {
   bashunit::spy::times_to_slot "$command"
   local times=$_BASHUNIT_SPY_TIMES_OUT
   local label="${3:-}"
-  if [ -z "$label" ]; then
-    bashunit::helper::normalize_test_function_name_to_slot "${FUNCNAME[1]}"
-    label=$_BASHUNIT_HELPER_NORMALIZED_OUT
-  fi
 
   if [ "$_BASHUNIT_SPY_REGISTERED_OUT" = false ]; then
     bashunit::spy::fail_unregistered "$command" "$label"
@@ -209,11 +186,12 @@ function assert_have_been_called_times() {
   fi
 
   if [ "$times" -ne "$expected_count" ]; then
-    bashunit::state::add_assertions_failed
-    bashunit::spy::call_log_to_slot "$command"
-    bashunit::console_results::print_failed_test "${label}" "${command}" \
-      "to have been called" "${expected_count} times" \
-      "actual" "${times} times" "$_BASHUNIT_SPY_CALL_LOG_OUT"
+    local expected="to have been called $expected_count times"
+    case "$expected_count" in
+    0) expected="to never have been called" ;;
+    1) expected="to have been called once" ;;
+    esac
+    bashunit::spy::fail_with_count "$label" "$command" "$expected" "$times"
     return
   fi
 
@@ -222,6 +200,7 @@ function assert_have_been_called_times() {
 
 
 function assert_have_been_called_nth_with() {
+  bashunit::assert::should_skip && return 0
   local nth=$1
 
   # Same guard as assert_have_been_called_times: $nth reaches an integer
@@ -243,33 +222,26 @@ function assert_have_been_called_nth_with() {
   local expected="$*"
 
   local variable
-  bashunit::helper::normalize_variable_name_to_slot "$command"
-  variable=$_BASHUNIT_HELPER_VARNAME_OUT
+  bashunit::doubles::variable_to_slot "$command"
+  variable=$_BASHUNIT_DOUBLES_VARIABLE_OUT
   local file_var="_BASHUNIT_SPY_${variable}_PARAMS_FILE"
-  local label
-  bashunit::helper::normalize_test_function_name_to_slot "${FUNCNAME[1]}"
-  label=$_BASHUNIT_HELPER_NORMALIZED_OUT
 
   bashunit::spy::times_to_slot "$command"
   local times=$_BASHUNIT_SPY_TIMES_OUT
 
   if [ "$_BASHUNIT_SPY_REGISTERED_OUT" = false ]; then
-    bashunit::spy::fail_unregistered "$command" "$label"
+    bashunit::spy::fail_unregistered "$command"
     return
   fi
 
   if [ "$nth" -gt "$times" ]; then
-    bashunit::state::add_assertions_failed
-    bashunit::spy::call_log_to_slot "$command"
-    bashunit::console_results::print_failed_test "${label}" \
-      "expected call" "at index ${nth} but" "only called ${times} times" \
-      "" "" "$_BASHUNIT_SPY_CALL_LOG_OUT"
+    bashunit::spy::fail_with_count "" "$command" "to have a call number $nth" "$times"
     return
   fi
 
   local line=""
   if [ -f "${!file_var-}" ]; then
-    line=$(sed -n "${nth}p" "${!file_var}" 2>/dev/null || true)
+    line=$(bashunit::dependencies::run sed -n "${nth}p" "${!file_var}" 2>/dev/null || true)
   fi
 
   local raw
@@ -278,9 +250,8 @@ function assert_have_been_called_nth_with() {
   raw=$_BASHUNIT_SPY_RAW_OUT
 
   if [ "$expected" != "$raw" ]; then
-    bashunit::state::add_assertions_failed
     bashunit::spy::call_log_to_slot "$command"
-    bashunit::console_results::print_failed_test "${label}" \
+    bashunit::assert::fail_with "" \
       "$expected" "but got " "$raw" "" "" "$_BASHUNIT_SPY_CALL_LOG_OUT"
     return
   fi
@@ -295,33 +266,20 @@ function assert_have_been_called_nth_with() {
 # for the case that matters most -- a destructive command that must not run.
 ##
 function assert_have_never_been_called() {
+  bashunit::assert::should_skip && return 0
   local command=$1
   bashunit::spy::times_to_slot "$command"
   local times=$_BASHUNIT_SPY_TIMES_OUT
   local label="${2:-}"
-  if [ -z "$label" ]; then
-    bashunit::helper::normalize_test_function_name_to_slot "${FUNCNAME[1]}"
-    label=$_BASHUNIT_HELPER_NORMALIZED_OUT
-  fi
 
-  # #895: a command nobody spied is a broken test, not a vacuous pass -- and
-  # this assertion is the one where a vacuous pass is most reassuring and most
-  # wrong.
+  # A never-called check still requires a registered spy to detect broken tests.
   if [ "$_BASHUNIT_SPY_REGISTERED_OUT" = false ]; then
     bashunit::spy::fail_unregistered "$command" "$label"
     return
   fi
 
   if [ "$times" -ne 0 ]; then
-    bashunit::state::add_assertions_failed
-    bashunit::spy::call_log_to_slot "$command"
-    local unit="times"
-    if [ "$times" -eq 1 ]; then
-      unit="time"
-    fi
-    bashunit::console_results::print_failed_test "${label}" "${command}" \
-      "to have never been called" "" \
-      "actual" "${times} ${unit}" "$_BASHUNIT_SPY_CALL_LOG_OUT"
+    bashunit::spy::fail_with_count "$label" "$command" "to never have been called" "$times"
     return
   fi
 
@@ -330,11 +288,5 @@ function assert_have_never_been_called() {
 
 
 function assert_not_called() {
-  local command=$1
-  local label="${2:-}"
-  if [ -z "$label" ]; then
-    bashunit::helper::normalize_test_function_name_to_slot "${FUNCNAME[1]}"
-    label=$_BASHUNIT_HELPER_NORMALIZED_OUT
-  fi
-  assert_have_been_called_times 0 "$command" "$label"
+  assert_have_been_called_times 0 "$1" "${2:-}"
 }

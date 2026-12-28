@@ -5,10 +5,26 @@ on:
     types: [published]
   workflow_dispatch:
 
+permissions:
+  contents: read
+
+# Serialize publishes: two releases racing would publish out of order.
+concurrency:
+  group: npm-publish
+  cancel-in-progress: false
+
 jobs:
+  verify:
+    uses: ./.github/workflows/build.yml
+    permissions:
+      contents: read
+
   publish:
     name: Publish bashunit to npm
+    if: github.repository == 'TypedDevs/bashunit'
+    needs: verify
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     permissions:
       contents: read
       id-token: write
@@ -17,6 +33,7 @@ jobs:
         uses: actions/checkout@v4
         with:
           fetch-depth: 1
+          persist-credentials: false
 
       # Note: no `registry-url` here on purpose. setup-node's registry-url writes
       # an .npmrc with `_authToken=${NODE_AUTH_TOKEN}`, which forces token auth and
@@ -26,39 +43,36 @@ jobs:
         with:
           node-version-file: .nvmrc
 
-      # OIDC trusted publishing (tokenless) requires npm >= 11.5.1.
-      # Node 22 (lts/jod) ships npm 10, so upgrade explicitly.
-      - name: Upgrade npm for trusted publishing
+      # OIDC trusted publishing (tokenless) requires npm >= 11.5.1 and
+      # Node >= 22.14. Node 22 (lts/jod) ships npm 10, so install a pinned
+      # npm instead of whatever `latest` happens to be at publish time.
+      - name: Install pinned npm for trusted publishing
         run: |
-          npm install -g npm@latest
-          echo "npm version after upgrade: $(npm -v)"
+          npm install -g npm@11.21.3
+          echo "npm $(npm -v)"
+          test "$(npm -v)" = "11.21.3"
 
-      - name: Set up Go
-        uses: actions/setup-go@v7
+      - name: Download verified binary
+        uses: actions/download-artifact@v4
         with:
-          go-version: '1.25'
-          cache: false
+          name: bashunit
+          path: bin
 
-      - name: Install standalone build optimizer
-        shell: bash
+      # Release tags carry no "v" prefix: 0.53.0, not v0.53.0. A manual run must
+      # start from the tag too, or it would publish commits the tag does not have:
+      #   gh workflow run npm-publish.yml --ref 0.53.0
+      - name: Verify package version matches the release tag
         run: |
-          echo "$(go env GOPATH)/bin" >> "$GITHUB_PATH"
-          go install mvdan.cc/sh/v3/cmd/shfmt@v3.13.1
+          package_version="$(node -p "require('./package.json').version")"
+          if [ "$GITHUB_REF_TYPE" != tag ] || [ "$package_version" != "$GITHUB_REF_NAME" ]; then
+            echo "::error::package.json is $package_version but this run is for $GITHUB_REF_TYPE $GITHUB_REF_NAME"
+            exit 1
+          fi
 
-      - name: Build bashunit single-file binary
-        shell: bash
-        run: ./build.sh bin
-
-      - name: Verify build artifact exists
-        shell: bash
-        run: |
-          test -x bin/bashunit || { echo "bin/bashunit missing or not executable"; exit 1; }
-
-      # No token: npm authenticates via GitHub OIDC (Trusted Publishing).
-      # Configure the trusted publisher once at npmjs.com -> bashunit -> Settings.
-      # Provenance is generated automatically.
+      # No token: npm authenticates via GitHub OIDC (trusted publishing).
+      # The bashunit package on npmjs.com must name TypedDevs/bashunit and
+      # npm-publish.yml as its trusted publisher, allowing direct publish.
       - name: Publish to npm
         run: |
-          echo "publishing with npm $(npm -v)"
-          echo "OIDC request url present: ${ACTIONS_ID_TOKEN_REQUEST_URL:+yes}${ACTIONS_ID_TOKEN_REQUEST_URL:-NO}"
-          npm publish --access public --loglevel verbose
+          chmod +x bin/bashunit
+          npm publish --access public --provenance

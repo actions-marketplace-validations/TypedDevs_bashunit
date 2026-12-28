@@ -1,24 +1,28 @@
 #!/usr/bin/env bash
 
-# The line classifier, as awk source.
-#
-# bashunit::coverage::is_executable_line is the reference implementation and
-# stays the place the rules are decided. This is the same rules in awk, so a
-# whole-file scan can classify without a Bash loop per line -- the shape
-# .claude/rules/perf-fork-budget.md prescribes for file scans (#1059).
-#
-# The two must agree exactly, or coverage numbers move silently. That is what
-# tests/unit/coverage/classifier_differential_test.sh checks, line by line,
-# over every `git ls-files '*.sh'` in the repo.
-#
-# It lives in a shell string rather than a .awk file because the build
-# flattens *.sh into one artifact (ADR-011); a separate file would not ship.
+# Keep whole-file awk classification aligned with is_executable_line.
+# tests/unit/coverage/classifier_differential_test.sh compares every source line.
+# One awk pass follows .agnostic-ai/rules/perf-fork-budget.md for file scans.
+# Keep the program in a shell string for flattened builds (ADR-011).
 
 # shellcheck disable=SC2016  # the $0/$1 in here are awk's, not the shell's
 _BASHUNIT_COVERAGE_AWK_RULES='
+# The name of the function that a line declares, or "". Bash takes almost any character in it,
+# as in deploy-app or build.site. Leaves what stands behind the declaration in _bu_body.
+function bu_declared(line,   name, has_keyword) {
+  if (line !~ /^[ \t]*function[ \t]/ && index(line, "()") == 0) { return "" }
+  sub(/^[ \t]+/, "", line)
+  has_keyword = sub(/^function[ \t]+/, "", line)
+  if (!match(line, /^[^ \t(){}#;&|<>=$`"\047\\]+/)) { return "" }
+  name = substr(line, 1, RLENGTH)
+  _bu_body = substr(line, RLENGTH + 1)
+  if (sub(/^[ \t]*\(\)/, "", _bu_body) || (has_keyword && _bu_body ~ /^[ \t]*([{(#]|$)/)) { return name }
+  return ""
+}
+
 # Whether a source line counts as executable. Mirrors
 # bashunit::coverage::is_executable_line, quirk for quirk.
-function bu_is_executable(line,   tmp, stripped, trimmed, first, rest, fn_rest, fn_name, cp_before, cp_after, i, c) {
+function bu_is_executable(line,   tmp, stripped, trimmed, first, rest, cp_before, cp_after) {
   # Empty means "nothing but SPACES": the reference strips spaces only, so a
   # line of tabs is not empty and goes on to the rules below.
   tmp = line
@@ -50,32 +54,8 @@ function bu_is_executable(line,   tmp, stripped, trimmed, first, rest, fn_rest, 
     if (first == "done") { return 0 }
   }
 
-  # Function declarations: `[function ]name()` with an optional trailing `{`,
-  # and no trailing comment.
-  if (index(trimmed, "()") > 0) {
-    fn_rest = trimmed
-    if (fn_rest ~ /^function[ \t]/) {
-      sub(/^function/, "", fn_rest)
-      sub(/^[ \t]+/, "", fn_rest)
-    }
-    if (substr(fn_rest, length(fn_rest), 1) == "{") {
-      fn_rest = substr(fn_rest, 1, length(fn_rest) - 1)
-      sub(/[ \t]+$/, "", fn_rest)
-    }
-    if (length(fn_rest) >= 2 && substr(fn_rest, length(fn_rest) - 1) == "()") {
-      fn_name = substr(fn_rest, 1, length(fn_rest) - 2)
-      sub(/[ \t]+$/, "", fn_name)
-      if (fn_name ~ /^[a-zA-Z_]/) {
-        # Every character after the first must be a name character; the
-        # reference accepts `:` so bashunit::fn() reads as a declaration.
-        for (i = 2; i <= length(fn_name); i++) {
-          c = substr(fn_name, i, 1)
-          if (c !~ /[a-zA-Z0-9_:]/) { return 1 }
-        }
-        return 0
-      }
-    }
-  }
+  # A declaration, with at most the start of the body and a comment behind it.
+  if (bu_declared(trimmed) != "" && _bu_body ~ /^[ \t]*([{(]?$|([{(][ \t]+)?#)/) { return 0 }
 
   # Case arms: something, then `)`, then end of line or a comment. The `)` only
   # closes an arm when no `(` opened earlier on the line, so `x=$(foo)`,
@@ -95,7 +75,7 @@ function bu_is_executable(line,   tmp, stripped, trimmed, first, rest, fn_rest, 
 
 # Whether a source line ends with a line continuation: an odd number of
 # trailing backslashes, and not a comment. Lives here because both the LCOV
-# emitter and the stats pass propagate hits along a continuation chain (#722).
+# emitter and the stats pass propagate hits along a continuation chain.
 function bu_ends_with_continuation(line,   lead, i, n) {
   lead = line
   sub(/^[ \t]+/, "", lead)
@@ -109,9 +89,10 @@ function bu_ends_with_continuation(line,   lead, i, n) {
 
 # The multi-line statement scanner, as awk. Mirrors
 # bashunit::coverage::scan_reset / scan_line / scan_is_open, which is the
-# reference and carries the full explanation of the state machine (#1338).
+# reference and carries the full explanation of the state machine.
 #
 # _bu_st[1.._bu_sp] is the context stack, innermost last: S single-quoted,
+# E single-quoted behind a dollar sign, where a backslash escapes the quote,
 # D double-quoted, A array literal, C command/process substitution,
 # R arithmetic paren, P other paren, Q case awaiting its subject,
 # H case header after its subject, K case expecting a pattern,
@@ -124,8 +105,10 @@ function bu_scan_reset() {
   _bu_hdtab = 0
   _bu_cont = 0
   _bu_command_start = 1
+  _bu_sub_count = 0
   _bu_sq = sprintf("%c", 39)
   _bu_special = "[" _bu_sq "\"\\\\#()<;&|]"
+  _bu_escaped_special = "[" _bu_sq "\\\\]"
   split("", _bu_st)
   split("", _bu_cont_depth)
 }
@@ -142,6 +125,26 @@ function bu_scan_heredoc(rest,   word) {
   gsub(/"/, "", word)
   gsub(_bu_sq, "", word)
   _bu_hd = word
+}
+
+# _bu_sub_open and _bu_sub_close hold the first and the last line of each substitution with
+# several lines, and _bu_sub_sign the character in front of it, for a caller that keeps the
+# current line in _bu_line.
+function bu_scan_open_substitution(sign) {
+  _bu_st[++_bu_sp] = "C"
+  _bu_opened[_bu_sp] = _bu_line
+  _bu_opened_by[_bu_sp] = sign
+  _bu_command_start = 1
+}
+
+function bu_scan_close_context() {
+  if (_bu_sp == 0) { return }
+  if (_bu_st[_bu_sp] == "C" && _bu_opened[_bu_sp] < _bu_line) {
+    _bu_sub_open[++_bu_sub_count] = _bu_opened[_bu_sp]
+    _bu_sub_close[_bu_sub_count] = _bu_line
+    _bu_sub_sign[_bu_sub_count] = _bu_opened_by[_bu_sp]
+  }
+  _bu_sp--
 }
 
 function bu_scan_pop_case() {
@@ -234,10 +237,11 @@ function bu_scan_line(line,   i, n, c, prev, top, body, rest, offset, lead, keyw
     # Skip ordinary text in one native scan, as the Bash reference does.
     rest = substr(line, i)
     if (top == "S") { offset = index(rest, _bu_sq) }
+    else if (top == "E") { offset = match(rest, _bu_escaped_special) }
     else if (top == "D") { offset = match(rest, /["\\$]/) }
     else { offset = match(rest, _bu_special) }
     head = offset ? substr(rest, 1, offset - 1) : rest
-    if (_bu_command_start && top != "S" && top != "D" && top != "A" &&
+    if (_bu_command_start && top != "S" && top != "E" && top != "D" && top != "A" &&
         top != "R") {
       bu_scan_words(head)
     }
@@ -247,8 +251,10 @@ function bu_scan_line(line,   i, n, c, prev, top, body, rest, offset, lead, keyw
     c = substr(line, i, 1)
     top = (_bu_sp > 0) ? _bu_st[_bu_sp] : ""
 
-    # Nothing but the closing quote is reported inside a single-quoted string.
-    if (top == "S") {
+    # Nothing but the closing quote is reported inside a single-quoted string,
+    # and a backslash with the next character when it is behind a dollar sign.
+    if (top == "E" && c != _bu_sq) { i++; continue }
+    if (top == "S" || top == "E") {
       if (c == _bu_sq) {
         _bu_sp--
         if (_bu_sp > 0 && _bu_st[_bu_sp] == "Q") { _bu_st[_bu_sp] = "H" }
@@ -263,7 +269,7 @@ function bu_scan_line(line,   i, n, c, prev, top, body, rest, offset, lead, keyw
     if (c == "\\") {
       if (i == n) { _bu_cont = 1 }
       else { _bu_command_start = 0 }
-      i++; prev = substr(line, i, 1); continue
+      i++; prev = c; continue
     }
 
     if (top == "D") {
@@ -278,7 +284,7 @@ function bu_scan_line(line,   i, n, c, prev, top, body, rest, offset, lead, keyw
           _bu_command_start = 0
           i += 2; prev = "("; continue
         }
-        _bu_sp++; _bu_st[_bu_sp] = "C"; _bu_command_start = 1
+        bu_scan_open_substitution("$")
         i++; prev = "("; continue
       }
       prev = c
@@ -286,7 +292,8 @@ function bu_scan_line(line,   i, n, c, prev, top, body, rest, offset, lead, keyw
     }
 
     if (c == _bu_sq) {
-      _bu_sp++; _bu_st[_bu_sp] = "S"
+      # Two dollar signs are the number of the process.
+      _bu_sp++; _bu_st[_bu_sp] = (match(head, /[$]+$/) && RLENGTH % 2) ? "E" : "S"
       if (top != "A" && top != "Q" && top != "H") { _bu_command_start = 0 }
       prev = c; continue
     }
@@ -314,20 +321,17 @@ function bu_scan_line(line,   i, n, c, prev, top, body, rest, offset, lead, keyw
         _bu_st[++_bu_sp] = "R"; _bu_st[++_bu_sp] = "R"
         i++; prev = "("; continue
       }
-      _bu_sp++
-      if (prev == "$") { _bu_st[_bu_sp] = "C"; _bu_command_start = 1 }
-      else if (top == "R") { _bu_st[_bu_sp] = "R" }
-      else if (prev == "<" || prev == ">") {
-        _bu_st[_bu_sp] = "C"; _bu_command_start = 1
-      }
-      else { _bu_st[_bu_sp] = (prev == "=") ? "A" : "P" }
+      if (prev == "$") { bu_scan_open_substitution(prev) }
+      else if (top == "R") { _bu_st[++_bu_sp] = "R" }
+      else if (prev == "<" || prev == ">") { bu_scan_open_substitution(prev) }
+      else { _bu_st[++_bu_sp] = (prev == "=") ? "A" : "P" }
       prev = c
       continue
     }
     if (c == ")") {
       if (top == "K") { _bu_st[_bu_sp] = "B"; _bu_command_start = 1 }
       else {
-        if (_bu_sp > 0) { _bu_sp-- }
+        bu_scan_close_context()
         if (_bu_sp > 0 && _bu_st[_bu_sp] == "Q") { _bu_st[_bu_sp] = "H" }
         _bu_command_start = (_bu_sp > 0 && _bu_st[_bu_sp] == "H")
       }
@@ -372,7 +376,7 @@ function bu_scan_open(   k) {
   if (_bu_hd != "") { return 1 }
   for (k = _bu_sp; k > 0; k--) {
     if (_bu_st[k] == "C") { return 0 }
-    if (_bu_st[k] == "S" || _bu_st[k] == "D" || _bu_st[k] == "A") { return 1 }
+    if (_bu_st[k] == "S" || _bu_st[k] == "E" || _bu_st[k] == "D" || _bu_st[k] == "A") { return 1 }
   }
   return 0
 }
@@ -386,20 +390,20 @@ function bu_scan_stack(   k, s) {
   return s
 }
 
-# Describes the literal spans held by the scanner stack before or after a line.
-# Command substitutions increase the command depth. Literal contexts remain
-# attached to the depth at which they opened while child commands are scanned.
+# Describes the spans held by the scanner stack before or after a line.
+# Command substitutions increase the command depth. They and the literal contexts
+# remain attached to the depth at which they opened while child commands are scanned.
 function bu_scan_span_state(after,   k, depth, c) {
   depth = 0
   if (after) { split("", _bu_after_span) }
   else { split("", _bu_before_span) }
   for (k = 1; k <= _bu_sp; k++) {
     c = _bu_st[k]
-    if (c == "C") { depth++ }
-    else if (c == "S" || c == "D" || c == "A") {
+    if (c == "C" || c == "S" || c == "E" || c == "D" || c == "A") {
       if (after) { _bu_after_span[depth] = 1 }
       else { _bu_before_span[depth] = 1 }
     }
+    if (c == "C") { depth++ }
   }
   for (k in _bu_cont_depth) {
     if (after) { _bu_after_span[k] = 1 }
@@ -412,7 +416,7 @@ function bu_scan_span_state(after,   k, depth, c) {
 # Gives every line of a multi-line statement the highest count recorded
 # anywhere in it. The DEBUG trap reports the statement on one line of the span
 # and which one depends on the Bash version, so the propagation runs in both
-# directions (#722, #1338). Mirrors the loop in get_all_line_hits.
+# directions. Mirrors the loop in get_all_line_hits.
 function bu_propagate(sl, hits, total,   ln, start, max, fill, h, open, d, was, now, member, n, parts, current) {
   bu_scan_reset()
   split("", span_lines)
@@ -467,10 +471,10 @@ function bu_propagate(sl, hits, total,   ln, start, max, fill, h, open, d, was, 
 
 # The DA/LF/LH block of one file's LCOV record, in one pass.
 #
-# Reads the file's aggregated hit block first (#1057), then the source, and
+# Reads the file's aggregated hit block first, then the source, and
 # applies the same continuation propagation the Bash reader does: the DEBUG
 # trap attributes a multi-line statement to its starting line, so the count
-# carries forward across the backslash chain (#722).
+# carries forward across the backslash chain.
 # shellcheck disable=SC2016
 _BASHUNIT_COVERAGE_AWK_LCOV='
 # The guard is FILENAME, not the usual `FNR == NR`: a run with no recorded hits
@@ -504,16 +508,9 @@ END {
 }
 '
 
-# Executable and hit counts for MANY files, in one awk invocation.
-#
-# The report needs a count per tracked file, and computing it per file meant a
-# Bash loop over every line of every file: 1956ms for 128 files, the last
-# per-line Bash loop in the report phase. Reading the manifest and walking each
-# pair with getline pays the cost of a fork once for the whole run (#1088).
-#
-# Input is a manifest of "<hits block>\t<source>" lines; output is
-# "<executable>\t<hit>\t<source>". The source path comes last so a path holding
-# a tab still reads back whole.
+# Count executable and hit lines for all files in one awk invocation.
+# Input is <hits block>	<source>. Output is <executable>	<hit>	<source>.
+# Put the source path last so embedded tabs remain part of the path.
 # shellcheck disable=SC2016
 _BASHUNIT_COVERAGE_AWK_STATS='
 {
@@ -553,19 +550,12 @@ _BASHUNIT_COVERAGE_AWK_STATS='
 }
 '
 
-# The whole LCOV report, in one awk invocation.
-#
-# report_lcov used to run three awk forks and two Bash loops per tracked file:
-# 3133ms for 128 files, of which the awk work itself was a rounding error. This
-# reads the same manifest as the stats pass and emits every record a file needs
-# from a single walk that already holds the source lines and the propagated hit
-# counts: 262ms, byte-identical output (#1090).
-#
-# Composed with the classifier rules, the declaration scanner and the branch
-# scanner, all of which are included ahead of it.
+# Emit complete LCOV records in one pass over the shared file manifest.
+# Reuse source lines and propagated hits for declarations and branches.
+# Classifier, declaration and branch scanners are included ahead of this pass.
 # shellcheck disable=SC2016
 _BASHUNIT_COVERAGE_AWK_LCOV_ALL='
-# An arm ran as often as its FIRST executable line did (#1061).
+# An arm ran as often as its FIRST executable line did.
 function bu_arm_taken(s, e,   ln) {
   for (ln = s; ln <= e; ln++) {
     if (!bu_is_executable(sl[ln])) { continue }

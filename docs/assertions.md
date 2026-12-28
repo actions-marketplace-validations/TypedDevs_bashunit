@@ -60,7 +60,18 @@ A **single** argument keeps its older meaning: it is run as one command word, so
 `assert_true "test -d /tmp"` looks for a command with that whole name and fails
 with `unknown command`. Quote the whole thing only with an `eval` prefix —
 `assert_true "eval test -d /tmp"` — or, better, drop the quotes and use the form
-above.
+above. The failure message says so when the quoted argument contains a space.
+
+A compound check with `&&` or `||` needs the `eval` prefix, because the separate
+arguments form runs a single command:
+
+```bash
+assert_true 'eval [ -f "$file" ] && grep -q foo "$file"'
+```
+
+Use single quotes around the whole string, as above. `eval` expands it, so with
+double quotes a variable is expanded twice and a path holding `$` or `$(...)`
+breaks or runs.
 
 Prefer a specific assertion such as `assert_directory_exists` when one exists for the check.
 
@@ -177,6 +188,8 @@ function test_failure() {
 
 Reports an error if `needle` is not a substring of `haystack`.
 
+Newlines at the end of `haystack` count only when `needle` ends with one.
+
 - [assert_not_contains](#assert-not-contains) is the inverse of this assertion and takes the same arguments.
 
 ::: code-group
@@ -239,7 +252,9 @@ The pattern may start with `-`.
 
 `pattern` is an ERE evaluated by `grep -E`. If it does not match as written, the value is
 retried with every newline replaced by a space, so a single-line pattern can match across
-lines: `assert_matches 'one two'` matches the two-line value `one\ntwo`.
+lines: `assert_matches 'one two'` matches the two-line value `one\ntwo`. A pattern with several
+lines matches as a whole: its line ends match those of the value, and `^` and `$` can stand at
+the start and the end of each line.
 
 - [assert_not_matches](#assert-not-matches) is the inverse of this assertion and takes the same arguments.
 
@@ -272,7 +287,9 @@ and the pattern is a fixed substring or a glob, prefer
 ## assert_string_starts_with
 > `assert_string_starts_with "needle" "haystack"...`
 
-Reports an error if `haystack` does not starts with `needle`.
+Reports an error if `haystack` does not start with `needle`.
+
+Newlines at the end of `haystack` count only when `needle` ends with one.
 
 - [assert_string_not_starts_with](#assert-string-not-starts-with) is the inverse of this assertion and takes the same arguments.
 
@@ -291,7 +308,9 @@ function test_failure() {
 ## assert_string_ends_with
 > `assert_string_ends_with "needle" "haystack"...`
 
-Reports an error if `haystack` does not ends with `needle`.
+Reports an error if `haystack` does not end with `needle`.
+
+Newlines at the end of `haystack` count only when `needle` ends with one.
 
 - [assert_string_not_ends_with](#assert-string-not-ends-with) is the inverse of this assertion and takes the same arguments.
 
@@ -310,7 +329,7 @@ function test_failure() {
 ## assert_string_matches_format
 > `assert_string_matches_format "format" "value"`
 
-Reports an error if `value` does not match the `format` string. The format string uses PHPUnit-style placeholders:
+Reports an error if `value` does not match the `format` string as a whole, also when it has several lines. The format string uses PHPUnit-style placeholders:
 
 | Placeholder | Matches |
 |-------------|---------|
@@ -340,7 +359,7 @@ function test_failure() {
 ## assert_line_count
 > `assert_line_count "count" "haystack"...`
 
-Reports an error if `haystack` does not contain `count` lines.
+Reports an error if `haystack` does not contain `count` lines. `count` must be a whole number.
 
 A literal `\n` (backslash followed by `n`) counts as a line break too, so
 `assert_line_count 2 'one\ntwo'` passes even though the value holds no real newline.
@@ -365,6 +384,8 @@ function test_failure() {
 > `assert_less_than "expected" "actual"`
 
 Reports an error if `actual` is not less than `expected`.
+
+Both values must be numbers: integers or decimals, with an optional sign, such as `-3`, `08` or `2.5`. Surrounding whitespace is ignored, so the padded output of `wc -l` works. Any other value, including an empty string, stops the test with a usage error. The same applies to `assert_less_or_equal_than`, `assert_greater_than` and `assert_greater_or_equal_than`.
 
 - [assert_greater_than](#assert-greater-than) is the inverse of this assertion and takes the same arguments.
 
@@ -533,7 +554,7 @@ Inputs are automatically converted to epoch seconds. Supported formats:
 You can mix formats in the same assertion (e.g., one epoch, one ISO).
 
 Anything else, including an empty string, fails the assertion with
-`Expected '<value>' to be 'a valid date'` rather than being coerced to `0`. This applies to
+`Expected '<value>' to be a valid date` rather than being coerced to `0`. This applies to
 all five date assertions.
 
 ::: code-group
@@ -789,7 +810,7 @@ function test_failure() {
 ## assert_array_length
 > `assert_array_length "expected_length" "array"`
 
-Reports an error if `array` does not have exactly `expected_length` elements.
+Reports an error if `array` does not have exactly `expected_length` elements. `expected_length` must be a whole number.
 
 ::: code-group
 ```bash [Example]
@@ -1105,9 +1126,9 @@ function test_failure() {
 ## assert_file_contains
 > `assert_file_contains "file" "search"`
 
-Reports an error if `file` does not contain the search string.
+Reports an error if `file` does not contain the search string, or if it does not exist.
 
-`search` is matched **literally** (`grep -F`); regex metacharacters have no special meaning.
+`search` is matched **literally**; regex metacharacters have no special meaning. It can have several lines.
 
 - [assert_file_not_contains](#assert-file-not-contains) is the inverse of this assertion and takes the same arguments.
 
@@ -1229,7 +1250,7 @@ function test_failure() {
 ## assert_is_file_empty
 > `assert_is_file_empty "file"`
 
-Reports an error if `file` is not empty.
+Reports an error if `file` is not empty, or if it does not exist.
 
 ::: code-group
 ```bash [Example]
@@ -1286,8 +1307,7 @@ function test_success() {
 ```[Output]
 ✗ Failed: Success
     Expected '/tmp/nope'
-    to be readable
-    but does not exist
+    to be readable, but it does not exist
 ```
 :::
 
@@ -1357,8 +1377,7 @@ function test_success() {
 ```[Output]
 ✗ Failed: Success
     Expected 'bin/tool'
-    to be executable
-    but is not executable
+    to be executable, but it is not
 ```
 :::
 
@@ -1527,10 +1546,11 @@ function test_failure() {
 ✓ Passed: Success
 ✗ Failed: Failure
     Expected '/tmp/file1.txt'
-    Compared '/tmp/file2.txt'
-    Diff '@@ -1 +1 @@
--file content
-+different content'
+    to have the same content as '/tmp/file2.txt'
+    Diff
+      @@ -1 +1 @@
+      -file content
+      +different content
 ```
 :::
 
@@ -1743,11 +1763,9 @@ function test_failed() {
 ## assert_file_not_contains
 > `assert_file_not_contains "file" "search"`
 
-Reports an error if `file` contains the search string.
+Reports an error if `file` contains the search string, or if it does not exist.
 
-`search` is matched as a **basic regular expression** (`grep`), unlike
-[assert_file_contains](#assert-file-contains) which matches literally, so
-`assert_file_not_contains file 'a.c'` fails on a file containing `abc`.
+`search` is matched **literally**; regex metacharacters have no special meaning. It can have several lines.
 
 - [assert_file_contains](#assert-file-contains) is the inverse of this assertion and takes the same arguments.
 
@@ -1903,8 +1921,7 @@ function test_failure() {
 ✓ Passed: Success
 ✗ Failed: Failure
     Expected '/tmp/file1.txt'
-    Compared '/tmp/file2.txt'
-    Diff 'Files are equals'
+    to have other content than '/tmp/file2.txt'
 ```
 :::
 
@@ -1974,7 +1991,7 @@ function test_failure() {
 ## assert_json_equals
 > `assert_json_equals "expected" "actual"`
 
-Reports an error if the two JSON strings are not structurally equal. Key order is ignored. Requires `jq` to be installed; if missing the test is skipped.
+Reports an error if the two JSON strings are not structurally equal, or if one of them is no JSON. Key order is ignored. Requires `jq` to be installed; if missing the test is skipped.
 
 ::: code-group
 ```bash [Example]
@@ -2010,7 +2027,7 @@ function test_failure() {
 ## assert_duration
 > `assert_duration "command" threshold_ms`
 
-Reports an error if `command` takes longer than `threshold_ms` milliseconds to execute. Uses the framework's portable clock internally.
+Reports an error if `command` takes longer than `threshold_ms` milliseconds to execute, or if it cannot run, such as a command that does not exist or has a syntax error. Uses the framework's portable clock internally.
 
 Requires `awk`, plus `bc` or `awk` for the arithmetic. Unlike the JSON assertions, the
 duration assertions do **not** skip when the tool is missing: the test is reported as an
@@ -2031,7 +2048,7 @@ function test_failure() {
 ## assert_duration_less_than
 > `assert_duration_less_than "command" threshold_ms`
 
-Reports an error if `command` takes `threshold_ms` milliseconds or more to execute. Stricter than [assert_duration](#assert-duration) which allows equal values.
+Reports an error if `command` takes `threshold_ms` milliseconds or more to execute, or if it cannot run. Stricter than [assert_duration](#assert-duration) which allows equal values.
 
 ::: code-group
 ```bash [Example]
@@ -2048,7 +2065,7 @@ function test_failure() {
 ## assert_duration_greater_than
 > `assert_duration_greater_than "command" threshold_ms`
 
-Reports an error if `command` completes in `threshold_ms` milliseconds or less. Useful for verifying that a command takes at least a minimum amount of time.
+Reports an error if `command` completes in `threshold_ms` milliseconds or less, or if it cannot run. Useful for verifying that a command takes at least a minimum amount of time.
 
 ::: code-group
 ```bash [Example]
@@ -2158,7 +2175,7 @@ function test_colored_render_modes() {
 Reports an error if the spied `command` was never called. Requires `bashunit::spy command` first — see [Test doubles](/test-doubles).
 
 Every `assert_have_been_called*` and `assert_not_called` fails with
-`was never registered as a spy` when the name was never passed to `bashunit::spy`,
+`to be a spy; create it first` when the name was never passed to `bashunit::spy`,
 including `assert_not_called`, which does **not** pass for an unspied name. Spies are
 cleared between tests, so spy inside the test that asserts on it.
 

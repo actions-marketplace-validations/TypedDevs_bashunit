@@ -16,14 +16,16 @@ env:
   BASHUNIT_NO_NETWORK: 'true'
 
 concurrency:
-  group: tests-${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+  # A retry of an older commit gets its own group.
+  group: tests-${{ github.workflow }}-${{ github.run_attempt == '1' && github.ref || github.run_id }}
+  cancel-in-progress: true
 
 jobs:
   ubuntu:
     name: "Ubuntu - ${{ matrix.name }}"
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
+    runs-on: ${{ matrix.os || 'ubuntu-latest' }}
+    # Without --parallel, the suite takes 8 to 12 minutes.
+    timeout-minutes: 25
     strategy:
       fail-fast: false
       matrix:
@@ -38,6 +40,10 @@ jobs:
             command: "./bashunit --parallel tests/"
           - name: "strict"
             command: "./bashunit --parallel --simple --strict tests/"
+          # Bash 5.2 with UTF-8, which many users have, reads some texts in another way.
+          - name: "24.04 parallel"
+            command: "LANG=C.UTF-8 ./bashunit --parallel tests/"
+            os: "ubuntu-24.04"
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -65,7 +71,7 @@ jobs:
   localized-ubuntu:
     name: "Ubuntu - ${{ matrix.name }} Locale"
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 15
     strategy:
       fail-fast: false
       matrix:
@@ -114,28 +120,13 @@ jobs:
           LANG: ${{ matrix.lang }}
           LC_ALL: ${{ matrix.lang }}
           TZ: ${{ matrix.tz }}
-        run: make test
+          BASHUNIT_PARALLEL_JOBS: 4
+        run: make test/parallel
 
   macos:
-    name: "macOS - ${{ matrix.name }}"
+    name: macOS tests
     runs-on: macos-latest
-    timeout-minutes: 10
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - name: "functional"
-            test_path: "tests/functional/*_test.sh"
-          - name: "unit 1/5"
-            test_path: "--shard 1/5 tests/unit"
-          - name: "unit 2/5"
-            test_path: "--shard 2/5 tests/unit"
-          - name: "unit 3/5"
-            test_path: "--shard 3/5 tests/unit"
-          - name: "unit 4/5"
-            test_path: "--shard 4/5 tests/unit"
-          - name: "unit 5/5"
-            test_path: "--shard 5/5 tests/unit"
+    timeout-minutes: 15
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -146,34 +137,24 @@ jobs:
         run: cp .env.example .env
 
       - name: Run Tests
-        run: ./bashunit --parallel --jobs 4 ${{ matrix.test_path }}
+        shell: bash
+        run: |
+          failed=0
+          run_shards() {
+            local path=$1 count=$2 shard
+            for ((shard = 1; shard <= count; shard++)); do
+              echo "::group::$path shard $shard/$count"
+              ./bashunit --parallel --jobs 4 --shard "$shard/$count" "$path" || failed=1
+              echo "::endgroup::"
+            done
+          }
 
-  macos-acceptance:
-    name: "macOS - acceptance"
-    if: github.event_name == 'push'
-    runs-on: macos-latest
-    timeout-minutes: 10
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - name: "1/3"
-            test_path: "--shard 1/3 tests/acceptance"
-          - name: "2/3"
-            test_path: "--shard 2/3 tests/acceptance"
-          - name: "3/3"
-            test_path: "--shard 3/3 tests/acceptance"
-    steps:
-      - name: Checkout
-        uses: actions/checkout@v4
-        with:
-          fetch-depth: 1
-
-      - name: Setup Config
-        run: cp .env.example .env
-
-      - name: "Run acceptance shard ${{ matrix.name }}"
-        run: ./bashunit --parallel --jobs 4 ${{ matrix.test_path }}
+          ./bashunit --parallel --jobs 4 tests/functional/*_test.sh || failed=1
+          run_shards tests/unit 5
+          if [ "$GITHUB_EVENT_NAME" = push ]; then
+            run_shards tests/acceptance 3
+          fi
+          exit "$failed"
 
   windows:
     name: "Windows - ${{ matrix.name }}"
@@ -281,3 +262,47 @@ jobs:
             adduser -D builder && \
             chown -R builder /project && \
             su - builder -c 'cd /project; BASHUNIT_NO_NETWORK=true ${{ matrix.command }}';"
+
+  red-hat:
+    name: "${{ matrix.name }} - parallel"
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: "Amazon Linux"
+            image: "amazonlinux:2023"
+          - name: "AlmaLinux"
+            image: "almalinux:9"
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: Set up Go
+        uses: actions/setup-go@v7
+        with:
+          go-version: '1.25'
+          cache: false
+
+      - name: Install standalone build optimizer
+        shell: bash
+        run: |
+          echo "$(go env GOPATH)/bin" >> "$GITHUB_PATH"
+          CGO_ENABLED=0 go install mvdan.cc/sh/v3/cmd/shfmt@v3.13.1
+
+      - name: Setup Config
+        run: cp .env.example .env
+
+      - name: Run Tests
+        run: |
+          docker run --rm \
+            -v "$(pwd)":/project \
+            -v "$(go env GOPATH)/bin/shfmt":/usr/local/bin/shfmt:ro \
+            ${{ matrix.image }} /bin/sh -c " \
+            dnf install -y -q --allowerasing diffutils findutils git jq make procps-ng shadow-utils util-linux && \
+            useradd -m builder && \
+            chown -R builder /project && \
+            su - builder -c 'cd /project; BASHUNIT_NO_NETWORK=true ./bashunit --parallel tests/';"

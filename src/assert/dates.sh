@@ -16,14 +16,36 @@ function bashunit::date::_bsd_to_epoch() {
   *) return 1 ;;
   esac
   # BSD date accepts an unparsed suffix, so validate the complete shape first.
-  date -j -f "$format" "$input" +%s 2>/dev/null
+  bashunit::dependencies::run date -j -f "$format" "$input" +%s 2>/dev/null
+}
+
+# Returns 1 for a day that its month does not have, and for a time zone that nobody has. The
+# date of macOS and the one of BusyBox count on, so 2023-02-30 is March 2.
+# Arguments: $1 - a date, with an offset without a colon
+function bashunit::date::_is_real() {
+  case "$1" in
+  *[+-]0[0-9][0-5][0-9] | *[+-]1[0-4][0-5][0-9]) ;;
+  *:[0-9][0-9][+-][0-9][0-9][0-9][0-9]) return 1 ;;
+  esac
+  case "$1" in [0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]*) ;; *) return 0 ;; esac
+  local year=$((10#${1:0:4})) month=$((10#${1:5:2})) day=$((10#${1:8:2})) days=31
+  case "$month" in
+  4 | 6 | 9 | 11) days=30 ;;
+  2)
+    days=28
+    if [ $((year % 4)) -eq 0 ] && { [ $((year % 100)) -ne 0 ] || [ $((year % 400)) -eq 0 ]; }; then
+      days=29
+    fi
+    ;;
+  esac
+  [ "$day" -ge 1 ] && [ "$day" -le "$days" ]
 }
 
 function bashunit::date::to_epoch() {
   local input="$1"
 
-  # GNU date treats an empty input as now; date assertions must reject it.
-  if [ -z "$input" ]; then
+  # GNU date treats an empty or blank input as today; date assertions must reject it.
+  if [ -z "${input//[[:space:]]/}" ]; then
     echo "$input"
     return 1
   fi
@@ -41,6 +63,11 @@ function bashunit::date::to_epoch() {
   *[+-][0-9][0-9]:[0-9][0-9]) input="${input%:??}${input##*:}" ;;
   esac
 
+  if ! bashunit::date::_is_real "$input"; then
+    echo "$1"
+    return 1
+  fi
+
   # Handle Z (UTC) suffix explicitly: BusyBox needs TZ=UTC, BSD needs +0000
   case "$input" in
   *Z)
@@ -48,8 +75,8 @@ function bashunit::date::to_epoch() {
     local utc_norm="${utc_input/T/ }"
     local epoch
     # GNU/BusyBox: parse in explicit UTC
-    epoch=$(TZ=UTC date -d "$utc_input" +%s 2>/dev/null) && { echo "$epoch"; return 0; }
-    epoch=$(TZ=UTC date -d "$utc_norm" +%s 2>/dev/null) && { echo "$epoch"; return 0; }
+    epoch=$(TZ=UTC bashunit::dependencies::run date -d "$utc_input" +%s 2>/dev/null) && { echo "$epoch"; return 0; }
+    epoch=$(TZ=UTC bashunit::dependencies::run date -d "$utc_norm" +%s 2>/dev/null) && { echo "$epoch"; return 0; }
     # BSD: use +0000 offset which %z understands
     epoch=$(bashunit::date::_bsd_to_epoch "${utc_input}+0000") && { echo "$epoch"; return 0; }
     echo "$input"
@@ -70,14 +97,14 @@ function bashunit::date::to_epoch() {
   # Format conversion (GNU vs BSD date)
   local epoch
   # Try GNU date first (-d flag) with original input
-  epoch=$(date -d "$input" +%s 2>/dev/null) && {
+  epoch=$(bashunit::dependencies::run date -d "$input" +%s 2>/dev/null) && {
     echo "$epoch"
     return 0
   }
   # If input has timezone offset, parse in UTC and adjust manually (BusyBox)
   case "$input" in
   *[+-][0-9][0-9][0-9][0-9])
-    epoch=$(TZ=UTC date -d "$normalized" +%s 2>/dev/null) && {
+    epoch=$(TZ=UTC bashunit::dependencies::run date -d "$normalized" +%s 2>/dev/null) && {
       local ilen=${#input}
       local ostart=$((ilen - 5))
       local osign="${input:$ostart:1}"
@@ -94,7 +121,7 @@ function bashunit::date::to_epoch() {
   esac
   # Try GNU date with normalized (space-separated) input
   if [ "$normalized" != "$input" ]; then
-    epoch=$(date -d "$normalized" +%s 2>/dev/null) && {
+    epoch=$(bashunit::dependencies::run date -d "$normalized" +%s 2>/dev/null) && {
       echo "$epoch"
       return 0
     }
@@ -109,58 +136,30 @@ function bashunit::date::to_epoch() {
   return 1
 }
 
-_BASHUNIT_DATE_EPOCH_OUT=""
+_BASHUNIT_DATE_EPOCHS_OUT=()
 
-##
-# Resolves $1 to epoch seconds into _BASHUNIT_DATE_EPOCH_OUT. Fails the current
-# assertion and returns 1 if $1 is not a parseable date.
-#
-# bashunit::date::to_epoch already signals an unparseable date with `return 1`
-# (echoing the raw input back rather than a number), but every assert_date_*
-# below used to capture only that echoed value with a plain `x="$(...)"` and
-# drop the return code -- so the raw, non-numeric string flowed on into an
-# unguarded integer comparison or `$(( ))`. That either crashed with a raw
-# "integer expression expected" shell error, or silently coerced to 0 and
-# produced a wrong answer with no error at all: two equally-unparseable inputs
-# compared equal to each other, so `assert_date_within_delta "" "" "5"` passed.
-#
-# Uses a fixed return slot rather than an outvar name, per bash-style.md's
-# preference. All five callers live in this file and read the slot immediately,
-# so one slot cannot be clobbered by an interleaved call -- and it avoids the
-# `eval` form entirely, whose internal locals can be shadowed by a caller that
-# happens to name its outvar the same thing (the bug behind PR #672).
-#
-# Arguments: $1 - raw date string
-# Returns: 0 and sets the slot when parseable, 1 after failing the assertion
-#
-# Callers MUST chain `|| return 0`, not bare `|| return`: every other failure
-# path in this file ends in `fail_with; return`, which returns 0 (fail_with's
-# own last command succeeds), so the enclosing test function's exit status
-# stays 0 on an assertion failure. Propagating this function's `return 1`
-# unchanged would make the *test function* exit non-zero, which
-# runner/exec.sh's `[ "$test_exit_code" -ne 0 ]` check reads as a runtime error
-# independently of the fail_with already made here -- reporting the one cause
-# as both Failed and Error.
-##
-function bashunit::date::_epoch_or_fail() {
-  local input=$1
-  local epoch
-  if epoch="$(bashunit::date::to_epoch "$input")"; then
-    _BASHUNIT_DATE_EPOCH_OUT=$epoch
-    return 0
-  fi
-  bashunit::assert::fail_with "" "${input}" "to be" "a valid date"
-  return 1
+# Resolves the dates into _BASHUNIT_DATE_EPOCHS_OUT, or fails the assertion at the first
+# invalid one: a calculation with it could print an error, or take it for a zero.
+function bashunit::date::_epochs_or_fail() {
+  local input epoch
+  _BASHUNIT_DATE_EPOCHS_OUT=()
+  for input in "$@"; do
+    if ! epoch="$(bashunit::date::to_epoch "$input")"; then
+      bashunit::assert::fail_with "" "$input" "to be a valid date"
+      return 1
+    fi
+    _BASHUNIT_DATE_EPOCHS_OUT[${#_BASHUNIT_DATE_EPOCHS_OUT[@]}]=$epoch
+  done
 }
 
 function assert_date_equals() {
   bashunit::assert::should_skip && return 0
 
-  local expected actual
-  bashunit::date::_epoch_or_fail "$1" || return 0
-  expected=$_BASHUNIT_DATE_EPOCH_OUT
-  bashunit::date::_epoch_or_fail "$2" || return 0
-  actual=$_BASHUNIT_DATE_EPOCH_OUT
+  if ! bashunit::date::_epochs_or_fail "$1" "$2"; then
+    bashunit::assert::status_of_failure
+    return
+  fi
+  local expected=${_BASHUNIT_DATE_EPOCHS_OUT[0]} actual=${_BASHUNIT_DATE_EPOCHS_OUT[1]}
 
   if [ "$actual" -ne "$expected" ]; then
     bashunit::assert::fail_with "" "${actual}" "to be equal to" "${expected}"
@@ -173,11 +172,11 @@ function assert_date_equals() {
 function assert_date_before() {
   bashunit::assert::should_skip && return 0
 
-  local expected actual
-  bashunit::date::_epoch_or_fail "$1" || return 0
-  expected=$_BASHUNIT_DATE_EPOCH_OUT
-  bashunit::date::_epoch_or_fail "$2" || return 0
-  actual=$_BASHUNIT_DATE_EPOCH_OUT
+  if ! bashunit::date::_epochs_or_fail "$1" "$2"; then
+    bashunit::assert::status_of_failure
+    return
+  fi
+  local expected=${_BASHUNIT_DATE_EPOCHS_OUT[0]} actual=${_BASHUNIT_DATE_EPOCHS_OUT[1]}
 
   if [ "$actual" -ge "$expected" ]; then
     bashunit::assert::fail_with "" "${actual}" "to be before" "${expected}"
@@ -190,11 +189,11 @@ function assert_date_before() {
 function assert_date_after() {
   bashunit::assert::should_skip && return 0
 
-  local expected actual
-  bashunit::date::_epoch_or_fail "$1" || return 0
-  expected=$_BASHUNIT_DATE_EPOCH_OUT
-  bashunit::date::_epoch_or_fail "$2" || return 0
-  actual=$_BASHUNIT_DATE_EPOCH_OUT
+  if ! bashunit::date::_epochs_or_fail "$1" "$2"; then
+    bashunit::assert::status_of_failure
+    return
+  fi
+  local expected=${_BASHUNIT_DATE_EPOCHS_OUT[0]} actual=${_BASHUNIT_DATE_EPOCHS_OUT[1]}
 
   if [ "$actual" -le "$expected" ]; then
     bashunit::assert::fail_with "" "${actual}" "to be after" "${expected}"
@@ -207,13 +206,11 @@ function assert_date_after() {
 function assert_date_within_range() {
   bashunit::assert::should_skip && return 0
 
-  local from to actual
-  bashunit::date::_epoch_or_fail "$1" || return 0
-  from=$_BASHUNIT_DATE_EPOCH_OUT
-  bashunit::date::_epoch_or_fail "$2" || return 0
-  to=$_BASHUNIT_DATE_EPOCH_OUT
-  bashunit::date::_epoch_or_fail "$3" || return 0
-  actual=$_BASHUNIT_DATE_EPOCH_OUT
+  if ! bashunit::date::_epochs_or_fail "$1" "$2" "$3"; then
+    bashunit::assert::status_of_failure
+    return
+  fi
+  local from=${_BASHUNIT_DATE_EPOCHS_OUT[0]} to=${_BASHUNIT_DATE_EPOCHS_OUT[1]} actual=${_BASHUNIT_DATE_EPOCHS_OUT[2]}
 
   if [ "$actual" -lt "$from" ] || [ "$actual" -gt "$to" ]; then
     bashunit::assert::fail_with "" "${actual}" "to be between" "${from} and ${to}"
@@ -226,11 +223,11 @@ function assert_date_within_range() {
 function assert_date_within_delta() {
   bashunit::assert::should_skip && return 0
 
-  local expected actual
-  bashunit::date::_epoch_or_fail "$1" || return 0
-  expected=$_BASHUNIT_DATE_EPOCH_OUT
-  bashunit::date::_epoch_or_fail "$2" || return 0
-  actual=$_BASHUNIT_DATE_EPOCH_OUT
+  if ! bashunit::date::_epochs_or_fail "$1" "$2"; then
+    bashunit::assert::status_of_failure
+    return
+  fi
+  local expected=${_BASHUNIT_DATE_EPOCHS_OUT[0]} actual=${_BASHUNIT_DATE_EPOCHS_OUT[1]}
   local delta="$3"
 
   local diff=$((actual - expected))

@@ -1,20 +1,10 @@
 #!/usr/bin/env bash
 
-##
-# Skips the test when jq is absent, so a JSON assertion reports "skipped"
-# rather than a failure the machine cannot help.
-#
-# The depth is stated explicitly, per the convention in src/api/skip_todo.sh:
-# `bashunit::skip` would read the label two frames up, which is this helper.
-# The test is two frames further -- test -> assert_json_* -> require_jq -- so
-# every JSON test skipped for a missing jq used to be reported under this
-# function's name, and several of them were indistinguishable (#1223).
-#
-# Returns: 0 when jq is available, 1 after marking the test skipped
-##
+# Skip JSON assertions when jq is unavailable.
+# Returns 0 with jq available, 1 after marking the test skipped.
 function bashunit::assert_json::require_jq() {
-  if ! command -v jq >/dev/null 2>&1; then
-    bashunit::skip::__mark "jq is required for JSON assertions" 3
+  if ! bashunit::dependencies::has jq; then
+    bashunit::skip::__mark "jq is required for JSON assertions"
     return 1
   fi
   return 0
@@ -28,7 +18,8 @@ function assert_json_key_exists() {
   local json="$2"
 
   local result
-  if ! result=$(printf '%s' "$json" | jq -e "$key" 2>/dev/null) || [ "$result" = "null" ]; then
+  if ! result=$(builtin printf '%s' "$json" | bashunit::dependencies::run jq -e "$key" 2>/dev/null) ||
+    [ "$result" = "null" ]; then
     bashunit::assert::fail_with "" "${json}" "to have key" "${key}"
     return
   fi
@@ -47,13 +38,13 @@ function assert_json_key_not_exists() {
   local key="$1"
   local json="$2"
 
-  if ! printf '%s' "$json" | jq -e 'true' >/dev/null 2>&1; then
-    bashunit::assert::fail_with "" "${json}" "to be valid JSON" ""
+  if ! builtin printf '%s' "$json" | bashunit::dependencies::run jq -e 'true' >/dev/null 2>&1; then
+    bashunit::assert::fail_with "" "${json}" "to be valid JSON"
     return
   fi
 
   local exists
-  if ! exists=$(printf '%s' "$json" | jq -r \
+  if ! exists=$(builtin printf '%s' "$json" | bashunit::dependencies::run jq -r \
     "(path($key)) as \$path | if \$path == [] then true else any(paths; . == \$path) end" \
     2>/dev/null); then
     bashunit::assert::fail_with "" "${json}" "to use a valid key path" "${key}"
@@ -76,8 +67,16 @@ function assert_json_contains() {
   local expected="$2"
   local json="$3"
 
-  local result
-  if ! result=$(printf '%s' "$json" | jq -e -r "$key" 2>/dev/null) || [ "$result" = "null" ]; then
+  local result found=true
+  result=$(builtin printf '%s' "$json" | bashunit::dependencies::run jq -e -r "$key" 2>/dev/null) || found=false
+  # Git Bash can lose the status. A text has quotes without -r, the values have none.
+  case "$result" in null | false | "")
+    if [ "$(builtin printf '%s' "$json" | bashunit::dependencies::run jq "$key" 2>/dev/null)" = "$result" ]; then
+      found=false
+    fi
+    ;;
+  esac
+  if [ "$found" = false ]; then
     bashunit::assert::fail_with "" "${json}" "to have key" "${key}"
     return
   fi
@@ -97,17 +96,19 @@ function assert_json_equals() {
   local expected="$1"
   local actual="$2"
 
-  # jq -S prints nothing (not an error message) on invalid JSON, so its exit
-  # code -- not just its output -- has to gate the comparison: two inputs that
-  # both fail to parse would otherwise both sort to "" and compare equal,
-  # reporting unparseable input as matching JSON instead of failing.
-  local expected_sorted actual_valid=true expected_valid=true
-  expected_sorted=$(printf '%s' "$expected" | jq -S '.' 2>/dev/null) || expected_valid=false
-  local actual_sorted
-  actual_sorted=$(printf '%s' "$actual" | jq -S '.' 2>/dev/null) || actual_valid=false
+  # jq prints nothing for a text that is no JSON, or for no text at all, so two of them
+  # would be equal.
+  local side sorted expected_sorted=""
+  for side in "$expected" "$actual"; do
+    sorted=$(builtin printf '%s' "$side" | bashunit::dependencies::run jq -S '.' 2>/dev/null) || sorted=""
+    if [ -z "$sorted" ]; then
+      bashunit::assert::fail_with "" "$side" "to be valid JSON"
+      return
+    fi
+    expected_sorted=${expected_sorted:-$sorted}
+  done
 
-  if [ "$expected_valid" = false ] || [ "$actual_valid" = false ] ||
-    [ "$expected_sorted" != "$actual_sorted" ]; then
+  if [ "$expected_sorted" != "$sorted" ]; then
     bashunit::assert::fail_with "" "${expected}" "but got " "${actual}"
     return
   fi
@@ -136,13 +137,13 @@ function assert_json_length() {
 
   bashunit::assert_json::require_jq || return 0
 
-  if ! printf '%s' "$json" | jq -e 'true' >/dev/null 2>&1; then
-    bashunit::assert::fail_with "" "${json}" "to be valid JSON" ""
+  if ! builtin printf '%s' "$json" | bashunit::dependencies::run jq -e 'true' >/dev/null 2>&1; then
+    bashunit::assert::fail_with "" "${json}" "to be valid JSON"
     return
   fi
 
   local exists
-  if ! exists=$(printf '%s' "$json" | jq -r \
+  if ! exists=$(builtin printf '%s' "$json" | bashunit::dependencies::run jq -r \
     "(path($key)) as \$path | if \$path == [] then true else any(paths; . == \$path) end" \
     2>/dev/null); then
     bashunit::assert::fail_with "" "${json}" "to use a valid key path" "${key}"
@@ -157,7 +158,7 @@ function assert_json_length() {
   local length_filter
   length_filter="$key | if type == \"array\" or type == \"object\" or type == \"string\""
   length_filter="$length_filter then length else error(\"unsupported type\") end"
-  if ! actual=$(printf '%s' "$json" | jq -r "$length_filter" 2>/dev/null); then
+  if ! actual=$(builtin printf '%s' "$json" | bashunit::dependencies::run jq -r "$length_filter" 2>/dev/null); then
     bashunit::assert::fail_with "" "${json}" "to have a measurable length at path" "${key}"
     return
   fi

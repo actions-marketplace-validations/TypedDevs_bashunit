@@ -36,8 +36,8 @@ function test_row_with_unavailable_storage() {
   } >"$dir/setup_failure_test.sh"
 
   local output code=0
-  output="$(PROVIDER_BODY_MARKER="$dir/body" ./bashunit "$mode" \
-    --env tests/acceptance/fixtures/.env.default --report-json "$dir/report.json" \
+  output="$(PROVIDER_BODY_MARKER="$dir/body" run_bashunit "$mode" \
+    --report-json "$dir/report.json" \
     "$dir/setup_failure_test.sh" 2>&1)" || code=$?
   output="$(printf '%s' "$output" | strip_ansi)"
 
@@ -70,7 +70,7 @@ function set_up_before_script() { MKTEMP=unusable_provider_storage; }'
       printf '%s\n' 'function set_up_before_script() {
   function bashunit::runner::parse_data_provider_args() {
     rm -f "$provider_arg_file"
-    printf "%s\0" row
+    printf "%s_\0" row
   }
 }'
     fi
@@ -84,8 +84,8 @@ function test_row_with_unreadable_storage() {
   } >"$dir/io_failure_test.sh"
 
   local output code=0
-  output="$(PROVIDER_BODY_MARKER="$dir/body" ./bashunit "$mode" \
-    --env tests/acceptance/fixtures/.env.default --report-json "$dir/report.json" \
+  output="$(PROVIDER_BODY_MARKER="$dir/body" run_bashunit "$mode" \
+    --report-json "$dir/report.json" \
     "$dir/io_failure_test.sh" 2>&1)" || code=$?
   output="$(printf '%s' "$output" | strip_ansi)"
 
@@ -126,7 +126,7 @@ function test_row_after_scratch_loss() {
 
   local output code=0
   output="$(PROVIDER_ROWS_MARKER="$dir/rows" PROVIDER_PUBLIC_FILES="$dir/public_files" \
-    ./bashunit "$mode" --env tests/acceptance/fixtures/.env.default \
+    run_bashunit "$mode" \
     "$dir/scratch_loss_test.sh" 2>&1)" || code=$?
   output="$(printf '%s' "$output" | strip_ansi)"
 
@@ -237,8 +237,9 @@ TEST
   while IFS= read -r path; do
     assert_file_not_exists "$path"
   done <"$dir/paths"
-  local leftover=0 entry
-  for entry in "$dir/tmp/bashunit/run"/*/* "$dir/tmp/bashunit/parallel"/*/*; do
+  local leftover=0 entry scratch="$dir/tmp/bashunit-$EUID/bashunit"
+  assert_directory_exists "$scratch/run"
+  for entry in "$scratch/run"/*/* "$scratch/parallel"/*/*; do
     if [ -e "$entry" ]; then
       leftover=$((leftover + 1))
     fi

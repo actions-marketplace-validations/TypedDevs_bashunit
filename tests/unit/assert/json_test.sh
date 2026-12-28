@@ -37,6 +37,24 @@ function test_successful_assert_json_contains_numeric() {
   assert_empty "$(assert_json_contains ".count" "42" '{"count":42}')"
 }
 
+function test_successful_assert_json_contains_the_text_null() {
+  if [ "$_JQ_AVAILABLE" = false ]; then bashunit::skip "jq required"; return; fi
+  assert_assertion_passes assert_json_contains ".name" "null" '{"name":"null"}'
+  assert_assertion_fails assert_json_contains ".name" "null" '{"name":null}'
+}
+
+# Git Bash lost the status of jq once.
+function test_assert_json_contains_does_not_need_the_status_of_jq() {
+  if [ "$_JQ_AVAILABLE" = false ]; then bashunit::skip "jq required"; return; fi
+  function bashunit::dependencies::run() { ("$@") || true; }
+
+  assert_assertion_fails assert_json_contains ".name" "null" '{"name":null}'
+  assert_assertion_fails assert_json_contains ".name" "false" '{"name":false}'
+  assert_assertion_fails assert_json_contains ".name" "" 'no json'
+  assert_assertion_passes assert_json_contains ".name" "false" '{"name":"false"}'
+  assert_assertion_passes assert_json_contains ".name" "" '{"name":""}'
+}
+
 function test_unsuccessful_assert_json_contains_wrong_value() {
   if [ "$_JQ_AVAILABLE" = false ]; then bashunit::skip "jq required"; return; fi
   local json='{"name":"bashunit"}'
@@ -76,32 +94,16 @@ function test_unsuccessful_assert_json_equals() {
     "$(assert_json_equals "$expected" "$actual")"
 }
 
-# jq -S silently produces empty output (not a parse-error message) on invalid
-# JSON; without checking its exit code, two differently-invalid or identically
-# unparseable inputs both sort to "" and compare equal, turning "not JSON at
-# all" into a false pass.
-function test_unsuccessful_assert_json_equals_when_expected_is_invalid_json() {
+# jq prints nothing for invalid JSON or for no text at all, for example when the command
+# failed that should print it. Two of them compared as equal.
+function test_assert_json_equals_fails_when_one_side_is_no_json() {
   if [ "$_JQ_AVAILABLE" = false ]; then bashunit::skip "jq required"; return; fi
-  local expected='not json'
-  local actual='{"a":1}'
 
-  assert_same \
-    "$(bashunit::console_results::print_failed_test \
-      "Unsuccessful assert json equals when expected is invalid json" \
-      "$expected" "but got " "$actual")" \
-    "$(assert_json_equals "$expected" "$actual")"
-}
-
-function test_unsuccessful_assert_json_equals_when_both_sides_are_invalid_json() {
-  if [ "$_JQ_AVAILABLE" = false ]; then bashunit::skip "jq required"; return; fi
-  local expected='not json'
-  local actual='also not json'
-
-  assert_same \
-    "$(bashunit::console_results::print_failed_test \
-      "Unsuccessful assert json equals when both sides are invalid json" \
-      "$expected" "but got " "$actual")" \
-    "$(assert_json_equals "$expected" "$actual")"
+  assert_assertion_fails_with "'no json'    to be valid JSON" assert_json_equals 'no json' '{"a":1}'
+  assert_assertion_fails_with "'no json'    to be valid JSON" assert_json_equals '{"a":1}' 'no json'
+  assert_assertion_fails_with "'no json'    to be valid JSON" assert_json_equals 'no json' 'no json'
+  assert_assertion_fails_with "''    to be valid JSON" assert_json_equals '' ''
+  assert_assertion_fails_with "''    to be valid JSON" assert_json_equals '{"a":1}' ''
 }
 
 function test_successful_assert_json_key_not_exists() {
@@ -138,7 +140,7 @@ function test_unsuccessful_assert_json_key_not_exists_when_json_is_invalid() {
   assert_same \
     "$(bashunit::console_results::print_failed_test \
       "Unsuccessful assert json key not exists when json is invalid" \
-      "$json" "to be valid JSON" "")" \
+      "$json" "to be valid JSON")" \
     "$(assert_json_key_not_exists ".password" "$json")"
 }
 
@@ -184,7 +186,7 @@ function test_unsuccessful_assert_json_length_when_json_is_invalid() {
   assert_same \
     "$(bashunit::console_results::print_failed_test \
       "Unsuccessful assert json length when json is invalid" \
-      "$json" "to be valid JSON" "")" \
+      "$json" "to be valid JSON")" \
     "$(assert_json_length 0 ".items" "$json")"
 }
 
@@ -212,11 +214,15 @@ function test_assert_json_length_rejects_non_numeric_expected_length() {
 }
 
 function test_new_json_assertions_use_the_existing_missing_jq_behavior() {
+  # shellcheck disable=SC2329 # The assertions call it.
+  function bashunit::dependencies::has() { [ "$1" != jq ]; }
+  export BASHUNIT_SIMPLE_OUTPUT=false
   local existing not_exists length
-  existing=$(PATH="" assert_json_key_exists ".name" '{}')
-  not_exists=$(PATH="" assert_json_key_not_exists ".name" '{}')
-  length=$(PATH="" assert_json_length 0 ".items" '{}')
+  existing=$(assert_json_key_exists ".name" '{}')
+  not_exists=$(assert_json_key_not_exists ".name" '{}')
+  length=$(assert_json_length 0 ".items" '{}')
 
+  assert_contains "jq is required" "$existing"
   assert_same "$existing" "$not_exists"
   assert_same "$existing" "$length"
 }

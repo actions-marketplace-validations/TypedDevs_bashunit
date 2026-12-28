@@ -1,5 +1,10 @@
 #!/usr/bin/env bash
-set -euo pipefail
+set -eu
+# Bash 3.0 reports a failing command as a success while pipefail is on.
+case "${BASH_VERSION:-}" in
+3.0*) set +o pipefail ;;
+*) set -o pipefail ;;
+esac
 
 declare -r BASHUNIT_MIN_BASH_VERSION="3.0"
 
@@ -19,8 +24,9 @@ function _check_bash_version() {
   # Compare against the declared minimum, minor included: comparing only the
   # major would accept any 3.x whatever the floor says.
   local major minor min_major min_minor
-  IFS=. read -r major minor <<<"$current_version"
-  IFS=. read -r min_major min_minor <<<"$BASHUNIT_MIN_BASH_VERSION"
+  # `builtin`: a test that mocks `read` can start another bashunit.
+  IFS=. builtin read -r major minor <<<"$current_version"
+  IFS=. builtin read -r min_major min_minor <<<"$BASHUNIT_MIN_BASH_VERSION"
   # Keep leading digits only, so a suffixed version (3.2.57(1)-release) compares.
   major=${major%%[!0-9]*}
   minor=${minor%%[!0-9]*}
@@ -35,13 +41,11 @@ function _check_bash_version() {
 _check_bash_version
 
 # shellcheck disable=SC2034
-declare -r BASHUNIT_VERSION="0.53.0"
+declare -r BASHUNIT_VERSION="0.54.0"
 
 # shellcheck disable=SC2155
-# `${x%/*}` rather than `$(dirname "$x")`: one fork on every invocation, and
-# the acceptance suite spawns hundreds of them (#1124). The expansion differs
-# from dirname only when the path holds no slash -- invoked as a bare name off
-# PATH -- which is what the guard covers.
+# Parameter expansion avoids a dirname fork. A bare PATH name needs the guard
+# because removing a slash suffix leaves that name unchanged.
 _bashunit_root="${BASH_SOURCE[0]%/*}"
 # No slash means a bare name off PATH (dirname: "."); empty means the
 # filesystem root (dirname: "/").
@@ -61,7 +65,7 @@ export BASHUNIT_WORKING_DIR
 for arg in "$@"; do
   case "$arg" in
   --skip-env-file)
-    # this-process-only (see the flag-parse loop in src/main/test.sh) (#837)
+    # this-process-only (see the flag-parse loop in src/main/test.sh)
     BASHUNIT_SKIP_ENV_FILE=true
     export -n BASHUNIT_SKIP_ENV_FILE
     ;;
@@ -92,10 +96,8 @@ source "$BASHUNIT_ROOT_DIR/src/runner/index.sh"
 source "$BASHUNIT_ROOT_DIR/src/benchmark/index.sh"
 source "$BASHUNIT_ROOT_DIR/src/main/index.sh"
 
-# check_os.sh runs its own init when sourced, above; calling it again here cost
-# a second `uname` on every invocation, plus the `grep /etc/os-release` inside
-# is_nixos on Linux (#1124). The tests re-init deliberately with a mocked
-# `uname`, so the function itself must stay re-runnable.
+# check_os.sh initializes when sourced. Keep its initializer re-runnable for
+# tests that mock uname, without another uname or Linux os-release lookup here.
 bashunit::clock::init
 
 # Subcommand detection
@@ -109,11 +111,6 @@ case "${1:-}" in
     _SUBCOMMAND="$1"
     _SUBCOMMAND_IS_EXPLICIT=true
     shift
-    ;;
-  learn)
-    printf "%sError: 'learn' was removed. Learn bashunit at https://bashunit.com%s\n" \
-      "$_BASHUNIT_COLOR_FAILED" "$_BASHUNIT_COLOR_DEFAULT" >&2
-    exit 1
     ;;
   -v | --version)
     bashunit::console_header::print_version
@@ -134,6 +131,13 @@ case "${1:-}" in
   *)
     # Path argument → assume "test"
     _SUBCOMMAND="test"
+    ;;
+esac
+
+case "$_SUBCOMMAND" in
+  test | bench | watch)
+    bashunit::main::split_option_values "$@"
+    set -- ${_BASHUNIT_MAIN_ARGUMENTS_OUT[@]+"${_BASHUNIT_MAIN_ARGUMENTS_OUT[@]}"}
     ;;
 esac
 

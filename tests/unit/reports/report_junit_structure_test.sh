@@ -89,11 +89,39 @@ function test_junit_failure_message_skips_the_failed_banner_line() {
 
   local content
   content="$(cat "$out")"
-  # The banner repeats the name attribute; the next line carries the reason.
-  assert_contains 'message="Expected &apos;a&apos;"' "$content"
+  # The banner repeats the name attribute; the next lines carry the reason.
+  assert_contains 'message="Expected &apos;a&apos; but got &apos;b&apos;"' "$content"
   # The body still opens with the full message, banner included.
   assert_contains 'Failed: it fails' "$content"
   rm -f "$out"
+}
+
+# @data_provider provide_headlines
+function test_junit_failure_headline() {
+  bashunit::reports::__failure_headline_to_slot "$1"
+
+  assert_same "$2" "$_BASHUNIT_REPORTS_HEADLINE_OUT"
+}
+
+function provide_headlines() {
+  bashunit::data_set $'✗ Failed: T\n    Expected \x27a\x27\n    but got  \x27b\x27\n    at a_test.sh:1' \
+    "Expected 'a' but got 'b'"
+  bashunit::data_set $'✗ Failed: T\n    Expected\n      a\n      b\n    to contain \x27c\x27\n    at a_test.sh:1' \
+    "Expected 'a…' to contain 'c'"
+  bashunit::data_set $'✗ Failed: T\n    Expected \x27to be empty\x27\n    but got\n      a\n      b\n    at a.sh:1' \
+    "Expected 'to be empty' but got 'a…'"
+  bashunit::data_set $'✗ Failed: T\n    Expected\n      a\n      b\n    but got\n      c\n      d' \
+    "Expected 'a…' but got 'c…'"
+  bashunit::data_set $'✗ Failed: T\n    Expected \x27a…\x27\n    but got  \x27a…\x27\n    a\n    [-b-]{+c+}\n    d' \
+    "Expected 'a…' but got 'a…': [-b-]{+c+}"
+  bashunit::data_set $'✗ Failed: T\n    Message:\n      a\n      b\n    at a_test.sh:1' "Message: 'a…'"
+  bashunit::data_set $'✗ Failed: T\n    Message: \x27a\x27\n    at a_test.sh:1' "Message: 'a'"
+  bashunit::data_set $'✗ Failed: T\n    Expected to match the snapshot\n    Snapshot: s\n    [-a-]' \
+    "Expected to match the snapshot"
+  bashunit::data_set $'✗ Error: T\n    kubectl: command not found\n    at a.sh:3' "kubectl: command not found"
+  bashunit::data_set "✗ Error: T" "✗ Error: T"
+  bashunit::data_set $'Expected 1 but got 2\nsecond line' "Expected 1 but got 2"
+  bashunit::data_set "" ""
 }
 
 function test_junit_system_out_present_only_when_the_test_printed_output() {
@@ -149,6 +177,45 @@ function test_junit_output_is_well_formed_xml() {
 
   assert_successful_code "$(xmllint --noout "$out" 2>&1)"
   rm -f "$out"
+}
+
+# @data_provider provide_milliseconds
+function test_junit_seconds() {
+  bashunit::reports::__ms_to_s "$1"
+
+  assert_same "$2" "$_BASHUNIT_REPORTS_MS_TO_S_OUT"
+}
+
+function provide_milliseconds() {
+  bashunit::data_set 0 0.000
+  bashunit::data_set 7 0.007
+  bashunit::data_set 42 0.042
+  bashunit::data_set 999 0.999
+  bashunit::data_set 1000 1.000
+  bashunit::data_set 61050 61.050
+  bashunit::data_set "" 0.000
+  bashunit::data_set "no number" 0.000
+}
+
+# @data_provider provide_texts_for_xml
+function test_junit_escapes_a_text() {
+  bashunit::reports::__xml_escape_to_slot "$1"
+
+  assert_same "$2" "$_BASHUNIT_REPORTS_XML_ESCAPE_OUT"
+}
+
+function provide_texts_for_xml() {
+  local long color=$'\033[31m' no_color=$'\033[0m' bell=$'\a'
+  long=$(printf '%0600d' 0)
+  bashunit::data_set "Adds two numbers" "Adds two numbers"
+  bashunit::data_set "Año nuevo ✓" "Año nuevo ✓"
+  bashunit::data_set "Adds ('2', \"3\")" "Adds (&apos;2&apos;, &quot;3&quot;)"
+  bashunit::data_set "a < b && b > c" "a &lt; b &amp;&amp; b &gt; c"
+  bashunit::data_set "&amp; \\& \\" "&amp;amp; \\&amp; \\"
+  bashunit::data_set "$long" "$long"
+  bashunit::data_set "$long & <$long>" "$long &amp; &lt;$long&gt;"
+  bashunit::data_set "${color}red${no_color} & ${bell}loud" "red &amp; loud"
+  bashunit::data_set $'one\ttab\nand a "line"' $'one\ttab\nand a &quot;line&quot;'
 }
 
 function test_junit_escapes_xml_in_system_out_and_failure() {

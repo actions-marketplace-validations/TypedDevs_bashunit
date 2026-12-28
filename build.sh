@@ -1,5 +1,10 @@
 #!/usr/bin/env bash
-set -euo pipefail
+set -eu
+# Bash 3.0 reports a failing command as a success while pipefail is on.
+case "${BASH_VERSION:-}" in
+3.0*) set +o pipefail ;;
+*) set -o pipefail ;;
+esac
 
 source src/system/check_os.sh
 bashunit::check_os::init
@@ -46,15 +51,18 @@ function build::generate_bin() {
   local temp
   temp="$(dirname "$out")/temp.$$.sh"
 
-  echo '#!/usr/bin/env bash' >"$temp"
   echo "Generating bashunit in the '$(dirname "$out")' folder..."
+
+  # Loading the modules depends on the shell options and the flags that the
+  # entrypoint handles above its first `source` line.
+  sed -n '/^source /q;p' bashunit >"$temp"
 
   local file
   for file in $(build::dependencies); do
     build::process_file "$file" "$temp"
   done
 
-  cat bashunit >>"$temp"
+  sed -n '/^source /,$p' bashunit >>"$temp"
   grep -v '^source ' "$temp" >"$out"
   rm "$temp"
   chmod u+x "$out"
@@ -186,13 +194,18 @@ function build::strip_comments() {
   # is jq's C-level recursive descent and only the matched paths are updated,
   # and `-c` skips pretty-printing 57 MB that shfmt immediately re-parses.
   # Same filter, byte-identical artifact, 6.5s -> 2.6s.
+  # The second part is for the comments in awk programs, which are strings here, in
+  # variables with _AWK in their name. Behind a backslash, such a line is no comment.
   local jq_filter='(.. | objects | select(has("Comments")) | .Comments) |= map(select(
         ((.Text // "") | startswith("!")) or
         ((.Text // "") | test("^ src/.*\\.sh$"))
-      ))'
+      ))
+    | (.Stmts[].Cmd.Assigns[]? | select(.Name.Value | test("_AWK(_|$)")) |
+        .Value.Parts[]? | select(.Type == "SglQuoted").Value) |= gsub("(?<!\\\\)\n[ \t]*#[^\n]*"; "")'
+  # With tabs for the indentation, the file is 26 KB smaller.
   if ! shfmt -ln=bash --to-json <"$file" \
     | jq -c "$jq_filter" \
-    | shfmt -i 2 --from-json >"$temp_file"; then
+    | shfmt -i 0 --from-json >"$temp_file"; then
     rm -f "$temp_file"
     echo "❌ Failed to strip comments from $file" >&2
     return 1

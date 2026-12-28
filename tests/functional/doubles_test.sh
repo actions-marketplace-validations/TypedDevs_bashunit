@@ -11,6 +11,17 @@ function provide_multiline_spy_arguments() {
   bashunit::data_set $'\nfirst\nsecond\n'
 }
 
+# Bash 3.0 doubled this byte when it split a text.
+function test_spy_keeps_a_control_byte_next_to_an_escape() {
+  local text=$'5%\001b\n\001c'
+  bashunit::spy control_byte_spy
+
+  control_byte_spy "$text"
+
+  assert_have_been_called_with control_byte_spy "$text"
+  assert_have_been_called_with_any control_byte_spy "$text"
+}
+
 # @data_provider provide_multiline_spy_arguments
 function test_spy_preserves_a_multiline_argument_as_one_call() {
   bashunit::spy multiline_argument_spy
@@ -30,7 +41,7 @@ function test_spy_failure_log_counts_a_multiline_argument_once() {
   local output=$_BASHUNIT_SPY_CALL_LOG_OUT
 
   assert_contains "Recorded calls to 'multiline_log_spy' (1):" "$output"
-  assert_contains $'first\nsecond tail' "$output"
+  assert_contains $' first\n         second tail' "$output"
   assert_not_contains '2:' "$output"
   assert_same \
     "$(bashunit::console_results::print_failed_test \
@@ -68,6 +79,36 @@ function test_spy_commands_called_when_executing_a_script() {
   assert_have_been_called ps
   assert_have_been_called awk
   assert_have_been_called head
+}
+
+function test_spy_records_every_line_of_an_argument_of_a_script() {
+  if [[ "${BASH_VERSINFO[0]}" -eq 3 ]]; then
+    bashunit::skip "Spies do not reach external scripts on Bash 3.x"
+    return
+  fi
+  local text=$'one\n\n100% two\n'
+  bashunit::spy ps
+
+  bash -c 'ps "$1" b' _ "$text"
+
+  assert_have_been_called_with ps "$text b"
+  assert_have_been_called_with_args ps "$text" b
+}
+
+# On Bash 3, recording such a call took minutes.
+function test_spy_with_a_long_argument_is_fast() {
+  local text i
+  text="$(for ((i = 1; i <= 2000; i++)); do echo "$i: 100% of a text"; done)"
+  bashunit::spy curl
+
+  measure_cpu curl -d "$text"
+  assert_less_than 5 "$CPU_SECONDS"
+
+  measure_cpu assert_have_been_called_with curl "-d $text"
+  assert_less_than 5 "$CPU_SECONDS"
+  assert_have_been_called_with_any curl "-d $text"
+  assert_have_been_called_nth_with 1 curl "-d $text"
+  assert_have_been_called_with_args curl -d "$text"
 }
 
 function test_spy_commands_called_when_executing_a_sourced_function() {
@@ -170,23 +211,28 @@ function test_assert_not_called_fails_when_the_command_was_never_spied() {
   assert_same \
     "$(bashunit::console_results::print_failed_test \
       "Assert not called fails when the command was never spied" \
-      "never_spied_command" "was never registered as a spy; call it first with" \
+      "never_spied_command" "to be a spy; create it first with" \
       "bashunit::spy never_spied_command")" \
     "$(assert_not_called never_spied_command)"
 }
 
 function test_call_assertions_fail_when_the_command_was_never_spied() {
   local label="Call assertions fail when the command was never spied"
-  local expected
-  expected="$(bashunit::console_results::print_failed_test "$label" \
-    "never_spied_command" "was never registered as a spy; call it first with" \
-    "bashunit::spy never_spied_command")"
-
-  assert_same "$expected" "$(assert_have_been_called never_spied_command)"
-  assert_same "$expected" "$(assert_have_been_called_times 0 never_spied_command)"
-  assert_same "$expected" "$(assert_have_been_called_with never_spied_command "x")"
-  assert_same "$expected" "$(assert_have_been_called_with_args never_spied_command "x")"
-  assert_same "$expected" "$(assert_have_been_called_nth_with 1 never_spied_command "x")"
+  local assertion
+  local args=()
+  for assertion in assert_have_been_called assert_have_been_called_times \
+    assert_have_been_called_with assert_have_been_called_with_args assert_have_been_called_nth_with; do
+    case "$assertion" in
+    assert_have_been_called) args=(never_spied_command) ;;
+    assert_have_been_called_times) args=(0 never_spied_command) ;;
+    assert_have_been_called_nth_with) args=(1 never_spied_command x) ;;
+    *) args=(never_spied_command x) ;;
+    esac
+    assert_same \
+      "$(bashunit::console_results::print_failed_test "$label" \
+        "never_spied_command" "to be a spy; create it first with" \
+        "bashunit::spy never_spied_command")" "$("$assertion" "${args[@]}")"
+  done
 }
 
 function test_call_assertions_fail_after_the_spy_was_unmocked() {
@@ -196,7 +242,7 @@ function test_call_assertions_fail_after_the_spy_was_unmocked() {
   assert_same \
     "$(bashunit::console_results::print_failed_test \
       "Call assertions fail after the spy was unmocked" \
-      "spy_to_be_unmocked" "was never registered as a spy; call it first with" \
+      "spy_to_be_unmocked" "to be a spy; create it first with" \
       "bashunit::spy spy_to_be_unmocked")" \
     "$(assert_not_called spy_to_be_unmocked)"
 }
@@ -213,8 +259,14 @@ function test_called_with_fails_when_the_spy_was_never_called() {
 
   assert_same \
     "$(bashunit::console_results::print_failed_test \
-      "Called with fails when the spy was never called" "never_called_with" "to have been called" "once")" \
+      "Called with fails when the spy was never called" "never_called_with" \
+      "to have been called, but it was never called")" \
     "$(assert_have_been_called_with never_called_with)"
+
+  assert_assertion_fails_with "to have been called with 'one two', but it was never called" \
+    assert_have_been_called_with never_called_with one two
+  assert_assertion_fails_with "to have been called with 'one…', but it was never called" \
+    assert_have_been_called_with never_called_with $'one\ntwo' 3
 }
 
 function test_called_with_args_fails_when_the_spy_was_never_called() {
@@ -222,8 +274,12 @@ function test_called_with_args_fails_when_the_spy_was_never_called() {
 
   assert_same \
     "$(bashunit::console_results::print_failed_test \
-      "Called with args fails when the spy was never called" "never_called_with_args" "to have been called" "once")" \
+      "Called with args fails when the spy was never called" "never_called_with_args" \
+      "to have been called, but it was never called")" \
     "$(assert_have_been_called_with_args never_called_with_args)"
+
+  assert_assertion_fails_with "to have been called with 'one two\\ three', but it was never called" \
+    assert_have_been_called_with_args never_called_with_args one "two three"
 }
 
 function test_called_with_fails_when_the_index_is_beyond_the_calls() {
@@ -234,7 +290,8 @@ function test_called_with_fails_when_the_index_is_beyond_the_calls() {
   assert_same \
     "$(bashunit::console_results::print_failed_test \
       "Called with fails when the index is beyond the calls" \
-      "expected call" "at index 5 but" "only called 1 times" "" "" "$_BASHUNIT_SPY_CALL_LOG_OUT")" \
+      "once_called_with" "to have a call number 5, but it was called once" \
+      "$_BASHUNIT_CONSOLE_NO_ACTUAL" "" "" "$_BASHUNIT_SPY_CALL_LOG_OUT")" \
     "$(assert_have_been_called_with once_called_with 5)"
 }
 
@@ -246,7 +303,8 @@ function test_called_with_rejects_index_zero() {
   assert_same \
     "$(bashunit::console_results::print_failed_test \
       "Called with rejects index zero" \
-      "expected call" "at index 0 but" "only called 1 times" "" "" "$_BASHUNIT_SPY_CALL_LOG_OUT")" \
+      "zero_index_called_with" "to have a call number 0, but it was called once" \
+      "$_BASHUNIT_CONSOLE_NO_ACTUAL" "" "" "$_BASHUNIT_SPY_CALL_LOG_OUT")" \
     "$(assert_have_been_called_with zero_index_called_with 0)"
 }
 
@@ -283,7 +341,8 @@ function test_failed_call_assertions_dump_the_recorded_calls() {
 
   assert_same \
     "$(bashunit::console_results::print_failed_test "$label" \
-      "spy_with_a_call_log" "to have been called" "0 times" "actual" "2 times" "$log")" \
+      "spy_with_a_call_log" "to never have been called, but it was called 2 times" \
+      "$_BASHUNIT_CONSOLE_NO_ACTUAL" "" "" "$log")" \
     "$(assert_not_called spy_with_a_call_log)"
 
   assert_same \
@@ -315,8 +374,65 @@ function test_called_with_any_fails_when_no_call_matches() {
   assert_same \
     "$(bashunit::console_results::print_failed_test \
       "Called with any fails when no call matches" \
-      "third" "not found in any of" "2 calls" "" "" "$_BASHUNIT_SPY_CALL_LOG_OUT")" \
+      "third" "to be the arguments of a call to" "spy_without_a_match" "" "" "$_BASHUNIT_SPY_CALL_LOG_OUT")" \
     "$(assert_have_been_called_with_any spy_without_a_match "third")"
+}
+
+# The variables of a double cannot have every character of its name.
+function test_doubles_with_similar_names_are_independent() {
+  function docker_compose() { echo "own wrapper"; }
+  bashunit::spy docker-compose
+  bashunit::spy docker_compose
+  bashunit::mock docker.compose echo "with a dot"
+
+  docker-compose up
+  docker-compose down
+  docker_compose ps
+
+  assert_have_been_called_times 2 docker-compose
+  assert_have_been_called_times 1 docker_compose
+  assert_have_been_called_with docker_compose ps
+  assert_same "with a dot" "$(docker.compose)"
+
+  bashunit::unmock docker-compose
+  assert_have_been_called_times 1 docker_compose
+  bashunit::unmock docker_compose
+  assert_same "own wrapper" "$(docker_compose)"
+}
+
+function test_a_double_can_have_an_accent_in_its_name() {
+  bashunit::spy año
+  bashunit::spy ano
+  bashunit::mock día echo hoy
+
+  año uno
+
+  assert_have_been_called_with año uno
+  assert_not_called ano
+  assert_same hoy "$(día)"
+}
+
+# In Bash 5.0 to 5.2 with a UTF-8 locale, `read` takes the line end for a part of a letter.
+function test_a_call_with_several_lines_and_a_byte_that_is_not_utf_8_is_one_call() {
+  bashunit::spy with_other_bytes
+
+  with_other_bytes $'a\351\nb%'
+  with_other_bytes z
+
+  assert_have_been_called_times 2 with_other_bytes
+  assert_have_been_called_nth_with 1 with_other_bytes $'a\351\nb%'
+  assert_have_been_called_nth_with 2 with_other_bytes z
+  assert_have_been_called_with_any with_other_bytes $'a\351\nb%'
+}
+
+function test_called_with_any_fails_when_the_spy_was_never_called() {
+  bashunit::spy never_called_with_any
+
+  assert_same \
+    "$(bashunit::console_results::print_failed_test \
+      "Called with any fails when the spy was never called" "never_called_with_any" \
+      "to have been called with 'third', but it was never called")" \
+    "$(assert_have_been_called_with_any never_called_with_any "third")"
 }
 
 function test_called_with_reports_which_call_it_compared() {
@@ -507,4 +623,25 @@ function test_mock_accepts_names_bash_allows() {
   assert_same "one" "$(foo-bar)"
   assert_same "two" "$(a.b)"
   assert_same "three" "$(a:b)"
+}
+
+# @data_provider provide_names_that_doubles_need
+function test_a_name_that_doubles_need_themselves_is_refused() {
+  local fn
+  for fn in bashunit::mock bashunit::mock_sequence bashunit::spy; do
+    assert_same \
+      "$(bashunit::console_results::print_failed_test "A name that doubles need themselves is refused" \
+        "$1" "is needed by bashunit itself and cannot be replaced with" "$fn")" \
+      "$("$fn" "$1" 0)"
+  done
+}
+
+function provide_names_that_doubles_need() {
+  bashunit::data_set "["
+  bashunit::data_set "break"
+  bashunit::data_set "builtin"
+  bashunit::data_set "continue"
+  bashunit::data_set "local"
+  bashunit::data_set "return"
+  bashunit::data_set "shift"
 }

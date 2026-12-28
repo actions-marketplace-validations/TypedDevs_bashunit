@@ -73,138 +73,6 @@ function tear_down() {
   fi
 }
 
-# === Coverage class tests ===
-
-function test_coverage_get_coverage_class_returns_high() {
-  local result
-  export BASHUNIT_COVERAGE_THRESHOLD_HIGH=80
-  export BASHUNIT_COVERAGE_THRESHOLD_LOW=50
-  result=$(bashunit::coverage::get_coverage_class 85)
-  assert_equals "high" "$result"
-}
-
-function test_coverage_get_coverage_class_returns_medium() {
-  local result
-  export BASHUNIT_COVERAGE_THRESHOLD_HIGH=80
-  export BASHUNIT_COVERAGE_THRESHOLD_LOW=50
-  result=$(bashunit::coverage::get_coverage_class 65)
-  assert_equals "medium" "$result"
-}
-
-function test_coverage_get_coverage_class_returns_low() {
-  local result
-  export BASHUNIT_COVERAGE_THRESHOLD_HIGH=80
-  export BASHUNIT_COVERAGE_THRESHOLD_LOW=50
-  result=$(bashunit::coverage::get_coverage_class 30)
-  assert_equals "low" "$result"
-}
-
-function test_coverage_get_coverage_class_boundary_high() {
-  local result
-  export BASHUNIT_COVERAGE_THRESHOLD_HIGH=80
-  export BASHUNIT_COVERAGE_THRESHOLD_LOW=50
-  result=$(bashunit::coverage::get_coverage_class 80)
-  assert_equals "high" "$result"
-}
-
-function test_coverage_get_coverage_class_boundary_low() {
-  local result
-  export BASHUNIT_COVERAGE_THRESHOLD_HIGH=80
-  export BASHUNIT_COVERAGE_THRESHOLD_LOW=50
-  result=$(bashunit::coverage::get_coverage_class 50)
-  assert_equals "medium" "$result"
-}
-
-# _BASHUNIT_DEFAULT_COVERAGE_THRESHOLD_HIGH/_LOW (env.sh) are the single source
-# of truth for the threshold defaults. When the BASHUNIT_COVERAGE_THRESHOLD_*
-# env vars are unset, get_coverage_class must fall back to those same globals
-# rather than an independently hardcoded number, so the two never drift apart.
-function test_coverage_get_coverage_class_falls_back_to_the_default_high_threshold_when_unset() {
-  local result
-  unset BASHUNIT_COVERAGE_THRESHOLD_HIGH
-  unset BASHUNIT_COVERAGE_THRESHOLD_LOW
-  result=$(bashunit::coverage::get_coverage_class "$_BASHUNIT_DEFAULT_COVERAGE_THRESHOLD_HIGH")
-  assert_equals "high" "$result"
-}
-
-function test_coverage_get_coverage_class_falls_back_to_the_default_low_threshold_when_unset() {
-  local result
-  unset BASHUNIT_COVERAGE_THRESHOLD_HIGH
-  unset BASHUNIT_COVERAGE_THRESHOLD_LOW
-  result=$(bashunit::coverage::get_coverage_class "$_BASHUNIT_DEFAULT_COVERAGE_THRESHOLD_LOW")
-  assert_equals "medium" "$result"
-}
-
-# === Percentage calculation tests ===
-
-function test_coverage_calculate_percentage_basic() {
-  local result
-  result=$(bashunit::coverage::calculate_percentage 5 10)
-  assert_equals "50" "$result"
-}
-
-function test_coverage_calculate_percentage_full_coverage() {
-  local result
-  result=$(bashunit::coverage::calculate_percentage 100 100)
-  assert_equals "100" "$result"
-}
-
-function test_coverage_calculate_percentage_zero_hits() {
-  local result
-  result=$(bashunit::coverage::calculate_percentage 0 50)
-  assert_equals "0" "$result"
-}
-
-function test_coverage_calculate_percentage_zero_executable() {
-  local result
-  result=$(bashunit::coverage::calculate_percentage 0 0)
-  assert_equals "0" "$result"
-}
-
-# === HTML escape tests ===
-
-function test_coverage_html_escape_ampersand() {
-  local result
-  result=$(bashunit::coverage::html_escape 'foo & bar')
-  assert_equals 'foo &amp; bar' "$result"
-}
-
-function test_coverage_html_escape_less_than() {
-  local result
-  result=$(bashunit::coverage::html_escape 'x < y')
-  assert_equals 'x &lt; y' "$result"
-}
-
-function test_coverage_html_escape_greater_than() {
-  local result
-  result=$(bashunit::coverage::html_escape 'x > y')
-  assert_equals 'x &gt; y' "$result"
-}
-
-function test_coverage_html_escape_combined() {
-  local result
-  # shellcheck disable=SC2016 # Single quotes intentional - testing literal string escaping
-  result=$(bashunit::coverage::html_escape 'if [[ $a < $b && $c > $d ]]; then')
-  # shellcheck disable=SC2016
-  assert_equals 'if [[ $a &lt; $b &amp;&amp; $c &gt; $d ]]; then' "$result"
-}
-
-# === Path to filename tests ===
-
-function test_coverage_path_to_filename_converts_slashes() {
-  cd /tmp || return
-  local result
-  result=$(bashunit::coverage::path_to_filename '/tmp/src/lib/utils.sh')
-  assert_equals 'src_lib_utils_sh' "$result"
-}
-
-function test_coverage_path_to_filename_handles_dots() {
-  cd /tmp || return
-  local result
-  result=$(bashunit::coverage::path_to_filename '/tmp/test.spec.sh')
-  assert_equals 'test_spec_sh' "$result"
-}
-
 # === Extract functions tests ===
 
 function test_coverage_extract_functions_finds_basic_function() {
@@ -312,8 +180,8 @@ bare_liner|3|3" "$result"
   rm -f "$temp_file"
 }
 
-# The three declaration spellings bash accepts, plus an indented one: `name()`,
-# `function name()` and `function name` with no parentheses at all.
+# The three declaration spellings bash accepts, `name()`, `function name()` and
+# `function name` with no parentheses at all, and the names that it accepts.
 function test_coverage_extract_functions_accepts_every_declaration_spelling() {
   local temp_file
   temp_file=$(mktemp)
@@ -331,6 +199,20 @@ function no_parens {
   indented() {
     echo "d"
   }
+function on_the_next_line
+{
+  echo "e"
+}
+with-dash() {
+  echo "f"
+}
+function with.dot { echo "g"; }
+año_nuevo() { # with a comment
+  echo "h"
+}
+9lives() {
+  echo "i"
+}
 FIXTURE
 
   local result
@@ -339,7 +221,12 @@ FIXTURE
   assert_same "bare|2|4
 keyword|5|7
 no_parens|8|10
-indented|11|13" "$result"
+indented|11|13
+on_the_next_line|14|17
+with-dash|18|20
+with.dot|21|21
+año_nuevo|22|24
+9lives|25|27" "$result"
 
   rm -f "$temp_file"
 }
@@ -363,18 +250,19 @@ FIXTURE
   rm -f "$temp_file"
 }
 
-# A name is only a name inside [a-zA-Z0-9_:] and starting with a letter or `_`,
-# and the declaration must continue with `()` or `{` -- a call is not a
-# definition.
+# A declaration needs `()` or `function`: a call is not a definition, also not one
+# with braces.
 function test_coverage_extract_functions_rejects_non_declarations() {
   local temp_file
   temp_file=$(mktemp)
   cat >"$temp_file" <<'FIXTURE'
 #!/usr/bin/env bash
-9lives() {
-  echo "starts with a digit"
-}
 call_me arg
+mkdir {src,lib}
+cat {a,b} |
+  sort
+list=()
+functions {a}
 real_fn() {
   echo "yes"
 }
@@ -383,7 +271,7 @@ FIXTURE
   local result
   result=$(bashunit::coverage::extract_functions "$temp_file")
 
-  assert_same "real_fn|6|8" "$result"
+  assert_same "real_fn|8|10" "$result"
 
   rm -f "$temp_file"
 }
@@ -565,29 +453,6 @@ FIXTURE
   extracted=$(bashunit::coverage::extract_functions "$temp_file" | awk -F'|' '{ print $1 "|" $2 }')
 
   assert_same "$oracle" "$extracted"
-}
-
-# === Line hits tests ===
-
-function test_coverage_get_all_line_hits_counts_per_line() {
-  BASHUNIT_COVERAGE="true"
-  bashunit::coverage::init
-
-  local test_file
-  test_file="$(bashunit::temp_file coverage_line_hits).sh"
-  printf 'echo one\necho two\necho three\necho four\necho five\n' >"$test_file"
-  {
-    echo "${test_file}:5"
-    echo "${test_file}:5"
-    echo "${test_file}:5"
-  } >>"$_BASHUNIT_COVERAGE_DATA_FILE"
-
-  local result
-  result=$(bashunit::coverage::get_all_line_hits "$test_file")
-
-  rm -f "$test_file"
-
-  assert_equals "5:3" "$result"
 }
 
 # A variable assignment is not a function definition. extract_functions cut the

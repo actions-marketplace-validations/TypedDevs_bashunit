@@ -28,7 +28,7 @@ Inputs are automatically converted to epoch seconds. Supported formats:
 You can mix formats in the same assertion (e.g., one epoch, one ISO).
 
 Anything else, including an empty string, fails the assertion with
-`Expected '<value>' to be 'a valid date'` rather than being coerced to `0`. This applies to
+`Expected '<value>' to be a valid date` rather than being coerced to `0`. This applies to
 all five date assertions.
 
 
@@ -67,4 +67,4 @@ A missing file fails the assertion and the message names its path.
 --------------
 > `assert_json_equals "expected" "actual"`
 
-Reports an error if the two JSON strings are not structurally equal. Key order is ignored. Requires `jq` to be installed; if missing the test is skipped.
+Reports an error if the two JSON strings are not structurally equal, or if one of them is no JSON. Key order is ignored. Requires `jq` to be installed; if missing the test is skipped.

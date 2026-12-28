@@ -42,7 +42,8 @@ function test_unsuccessful_spy_called() {
   bashunit::spy ps
 
   assert_same \
-    "$(bashunit::console_results::print_failed_test "Unsuccessful spy called" "ps" "to have been called" "once")" \
+    "$(bashunit::console_results::print_failed_test "Unsuccessful spy called" "ps" \
+      "to have been called, but it was never called")" \
     "$(assert_have_been_called ps)"
 }
 
@@ -64,8 +65,8 @@ function test_unsuccessful_spy_called_times() {
   bashunit::spy::call_log_to_slot ps
 
   assert_same "$(bashunit::console_results::print_failed_test "Unsuccessful spy called times" "ps" \
-    "to have been called" "1 times" \
-    "actual" "2 times" "$_BASHUNIT_SPY_CALL_LOG_OUT")" \
+    "to have been called once, but it was called 2 times" \
+    "$_BASHUNIT_CONSOLE_NO_ACTUAL" "" "" "$_BASHUNIT_SPY_CALL_LOG_OUT")" \
     "$(assert_have_been_called_times 1 ps)"
 }
 
@@ -92,8 +93,8 @@ function test_unsuccessful_spy_with_source_function_have_been_called() {
   assert_same "$(bashunit::console_results::print_failed_test \
     "Unsuccessful spy with source function have been called" \
     "function_to_be_spied_on" \
-    "to have been called" "1 times" \
-    "actual" "2 times" "$_BASHUNIT_SPY_CALL_LOG_OUT")" \
+    "to have been called once, but it was called 2 times" \
+    "$_BASHUNIT_CONSOLE_NO_ACTUAL" "" "" "$_BASHUNIT_SPY_CALL_LOG_OUT")" \
     "$(assert_have_been_called_times 1 function_to_be_spied_on)"
 }
 
@@ -177,6 +178,22 @@ function test_spy_call_log_caps_the_dump_with_an_explicit_marker() {
   assert_contains "… and 3 more" "$_BASHUNIT_SPY_CALL_LOG_OUT"
 }
 
+function test_spy_call_log_shortens_a_long_call() {
+  bashunit::spy spy_with_long_call
+  local long
+  long="$(printf '%0600d' 0)"
+
+  spy_with_long_call "$long"
+  spy_with_long_call "${long:0:500}"
+
+  bashunit::spy::call_log_to_slot spy_with_long_call
+
+  assert_contains "      ${_BASHUNIT_COLOR_FAINT}1:${_BASHUNIT_COLOR_DEFAULT} ${long:0:500}… (600 characters)" \
+    "$_BASHUNIT_SPY_CALL_LOG_OUT"
+  assert_string_ends_with "      ${_BASHUNIT_COLOR_FAINT}2:${_BASHUNIT_COLOR_DEFAULT} ${long:0:500}" \
+    "$_BASHUNIT_SPY_CALL_LOG_OUT"
+}
+
 function test_spy_call_log_is_empty_without_recorded_calls() {
   bashunit::spy spy_without_calls
 
@@ -222,8 +239,8 @@ function test_spy_unsuccessful_not_called() {
 
   assert_same \
     "$(bashunit::console_results::print_failed_test "Spy unsuccessful not called" "ps" \
-      "to have been called" "0 times" \
-      "actual" "1 times" "$_BASHUNIT_SPY_CALL_LOG_OUT")" \
+      "to never have been called, but it was called once" \
+      "$_BASHUNIT_CONSOLE_NO_ACTUAL" "" "" "$_BASHUNIT_SPY_CALL_LOG_OUT")" \
     "$(assert_not_called ps)"
 }
 
@@ -279,8 +296,8 @@ function test_unsuccessful_spy_nth_called_with_invalid_index() {
   assert_same \
     "$(bashunit::console_results::print_failed_test \
       "Unsuccessful spy nth called with invalid index" \
-      "expected call" "at index 5 but" "only called 1 times" \
-      "" "" "$_BASHUNIT_SPY_CALL_LOG_OUT")" \
+      "ps" "to have a call number 5, but it was called once" \
+      "$_BASHUNIT_CONSOLE_NO_ACTUAL" "" "" "$_BASHUNIT_SPY_CALL_LOG_OUT")" \
     "$(assert_have_been_called_nth_with 5 ps "first")"
 }
 
@@ -373,8 +390,8 @@ function test_assert_have_never_been_called_fails_when_the_command_ran() {
   assert_same \
     "$(bashunit::console_results::print_failed_test \
       "Assert have never been called fails when the command ran" \
-      "a_called_command" "to have never been called" "" \
-      "actual" "1 time" "$(expected_call_log a_called_command)")" \
+      "a_called_command" "to never have been called, but it was called once" \
+      "$_BASHUNIT_CONSOLE_NO_ACTUAL" "" "" "$(expected_call_log a_called_command)")" \
     "$(assert_have_never_been_called a_called_command)"
 }
 
@@ -382,12 +399,78 @@ function test_assert_have_never_been_called_fails_when_the_command_ran() {
 # against the renderer rather than the captured text, because --simple mode
 # prints a one-char marker and would make an assert_contains here vacuous.
 function test_assert_have_never_been_called_fails_for_a_command_that_was_never_spied() {
-  local expected
-  expected="$(bashunit::console_results::print_failed_test \
+  assert_same "$(bashunit::console_results::print_failed_test \
     "Assert have never been called fails for a command that was never spied" \
     "a_command_nobody_spied" \
-    "was never registered as a spy; call it first with" \
-    "bashunit::spy a_command_nobody_spied")"
+    "to be a spy; create it first with" \
+    "bashunit::spy a_command_nobody_spied")" \
+    "$(assert_have_never_been_called a_command_nobody_spied)"
+}
 
-  assert_same "$expected" "$(assert_have_never_been_called a_command_nobody_spied)"
+function test_mock_here_string_keeps_quotes_and_dollar_signs() {
+  bashunit::mock curl_json_1470 <<<'{"ok": true, "price": "$5"}'
+
+  assert_same '{"ok": true, "price": "$5"}' "$(curl_json_1470)"
+}
+
+function test_mock_here_string_does_not_run_command_substitutions() {
+  local marker
+  marker="$(bashunit::temp_dir)/created_by_mock"
+  bashunit::mock ps_exec_1470 <<<"run \$(touch '$marker') and \`touch '$marker'\` done"
+
+  assert_same "run \$(touch '$marker') and \`touch '$marker'\` done" "$(ps_exec_1470)"
+  assert_file_not_exists "$marker"
+}
+
+function test_mock_quoted_heredoc_returns_text_literally() {
+  bashunit::mock log_1470 <<'TEXT'
+line one $HOME
+  indented `id` "q" 'single'
+C:\new\table -n
+TEXT
+
+  assert_same 'line one $HOME
+  indented `id` "q" '"'single'"'
+C:\new\table -n' "$(log_1470)"
+}
+
+function test_mock_here_string_starting_with_a_dash_is_printed() {
+  bashunit::mock flag_1470 <<<"-n"
+
+  assert_same "-n" "$(flag_1470)"
+}
+
+function test_mock_here_string_reaches_child_bash() {
+  bashunit::mock child_1470 <<<'child says "$hi"'
+
+  assert_same 'child says "$hi"' "$(bash -c 'child_1470')"
+}
+
+function test_mock_here_string_keeps_distinct_names_after_normalization() {
+  bashunit::mock output-collision-1470 <<<first
+  bashunit::mock output_collision_1470 <<<second
+
+  assert_same first "$(output-collision-1470)"
+  assert_same second "$(output_collision_1470)"
+  assert_same first "$(bash -c 'output-collision-1470')"
+
+  bashunit::unmock output-collision-1470
+  assert_same second "$(output_collision_1470)"
+}
+
+function test_unmock_restores_a_surviving_mock_after_another_is_added() {
+  function sparse_remaining_1470() { echo original; }
+  bashunit::mock sparse_first_1470 <<<first
+  local output_var="_BASHUNIT_MOCK_OUTPUT_${_BASHUNIT_MOCK_OUTPUT_NEXT}"
+  bashunit::mock sparse_remaining_1470 <<<second
+  bashunit::unmock sparse_first_1470
+  bashunit::mock sparse_other_1470 <<<third
+
+  bashunit::unmock sparse_remaining_1470
+
+  assert_same original "$(sparse_remaining_1470)"
+  local status=0
+  declare -p "$output_var" >/dev/null 2>&1 || status=$?
+  assert_same 1 "$status"
+  assert_same third "$(sparse_other_1470)"
 }

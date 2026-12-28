@@ -1,6 +1,12 @@
 #!/usr/bin/env bash
 
 _BASHUNIT_CLOCK_NOW_IMPL=""
+_BASHUNIT_CLOCK_PROGRAM=""
+
+# Prints the path of a program. A test file can have a double with its name.
+function bashunit::clock::_find_program() {
+  builtin type -P "$1"
+}
 
 function bashunit::clock::_choose_impl() {
   local shell_time
@@ -16,17 +22,18 @@ function bashunit::clock::_choose_impl() {
     return 0
   fi
 
-  # 2. Unix date +%s%N (no subprocess overhead on supported systems)
+  # 2. date +%s%N, which starts faster than any interpreter
   attempts[attempts_count]="date"
   attempts_count=$((attempts_count + 1))
-  if ! bashunit::check_os::is_macos && ! bashunit::check_os::is_alpine; then
+  if ! bashunit::check_os::is_alpine; then
     local result
-    result=$(date +%s%N 2>/dev/null)
-    # A pure-digit result means %N expanded; a literal "N" (unsupported date)
-    # contains a non-digit, so the digits-only check alone is sufficient.
+    _BASHUNIT_CLOCK_PROGRAM=$(bashunit::clock::_find_program date) || true
+    result=$("$_BASHUNIT_CLOCK_PROGRAM" +%s%N 2>/dev/null)
+    # Without %N, some print an "N", such as the date of older versions of macOS, and
+    # BusyBox only the ten digits of the seconds.
     case "$result" in
     '' | *[!0-9]*) ;;
-    *)
+    ???????????????????*)
       _BASHUNIT_CLOCK_NOW_IMPL="date"
       return 0
       ;;
@@ -41,7 +48,9 @@ function bashunit::clock::_choose_impl() {
   attempts_count=$((attempts_count + 1))
   if bashunit::dependencies::has_perl; then
     local perl_now
-    perl_now="$(perl -MTime::HiRes -e 'printf("%.0f\n", Time::HiRes::time() * 1000000000)' 2>/dev/null)"
+    _BASHUNIT_CLOCK_PROGRAM=$(bashunit::clock::_find_program perl) || true
+    perl_now="$("$_BASHUNIT_CLOCK_PROGRAM" -MTime::HiRes \
+      -e 'printf("%.0f\n", Time::HiRes::time() * 1000000000)' 2>/dev/null)"
     case "$perl_now" in
     '' | *[!0-9]*) ;;
     *)
@@ -56,6 +65,7 @@ function bashunit::clock::_choose_impl() {
   attempts[attempts_count]="Python"
   attempts_count=$((attempts_count + 1))
   if bashunit::dependencies::has_python; then
+    _BASHUNIT_CLOCK_PROGRAM=$(bashunit::clock::_find_program python) || true
     _BASHUNIT_CLOCK_NOW_IMPL="python"
     return 0
   fi
@@ -64,6 +74,7 @@ function bashunit::clock::_choose_impl() {
   attempts[attempts_count]="Node"
   attempts_count=$((attempts_count + 1))
   if bashunit::dependencies::has_node; then
+    _BASHUNIT_CLOCK_PROGRAM=$(bashunit::clock::_find_program node) || true
     _BASHUNIT_CLOCK_NOW_IMPL="node"
     return 0
   fi
@@ -72,6 +83,7 @@ function bashunit::clock::_choose_impl() {
   attempts[attempts_count]="PowerShell"
   attempts_count=$((attempts_count + 1))
   if bashunit::check_os::is_windows && bashunit::dependencies::has_powershell; then
+    _BASHUNIT_CLOCK_PROGRAM=$(bashunit::clock::_find_program powershell) || true
     _BASHUNIT_CLOCK_NOW_IMPL="powershell"
     return 0
   fi
@@ -79,7 +91,8 @@ function bashunit::clock::_choose_impl() {
   # 7. Very last fallback: seconds resolution only
   attempts[attempts_count]="date-seconds"
   attempts_count=$((attempts_count + 1))
-  if date +%s &>/dev/null; then
+  _BASHUNIT_CLOCK_PROGRAM=$(bashunit::clock::_find_program date) || true
+  if "$_BASHUNIT_CLOCK_PROGRAM" +%s &>/dev/null; then
     _BASHUNIT_CLOCK_NOW_IMPL="date-seconds"
     return 0
   fi
@@ -90,12 +103,13 @@ function bashunit::clock::_choose_impl() {
   return 1
 }
 
-# Returns 0 when the chosen clock impl forks an interpreter (perl/python/node/
-# powershell), so callers can skip optional timing to avoid a per-read fork (#765).
+# Returns 0 when the chosen clock starts an interpreter for each reading, or a process on
+# macOS, where that takes long. Callers can then skip optional timing.
 function bashunit::clock::is_expensive() {
   [ -n "$_BASHUNIT_CLOCK_NOW_IMPL" ] || bashunit::clock::_choose_impl >/dev/null 2>&1 || true
   case "$_BASHUNIT_CLOCK_NOW_IMPL" in
   perl | python | node | powershell) return 0 ;;
+  date) bashunit::check_os::is_macos ;;
   *) return 1 ;;
   esac
 }
@@ -122,21 +136,23 @@ function bashunit::clock::now_to_slot() {
 
   case "$_BASHUNIT_CLOCK_NOW_IMPL" in
   perl)
-    _BASHUNIT_CLOCK_NOW_OUT="$(perl -MTime::HiRes -e 'printf("%.0f\n", Time::HiRes::time() * 1000000000)')"
+    _BASHUNIT_CLOCK_NOW_OUT="$("$_BASHUNIT_CLOCK_PROGRAM" -MTime::HiRes \
+      -e 'printf("%.0f\n", Time::HiRes::time() * 1000000000)')"
     ;;
   python)
     _BASHUNIT_CLOCK_NOW_OUT="$(
-      python - <<'EOF'
+      "$_BASHUNIT_CLOCK_PROGRAM" - <<'EOF'
 import time, sys
 sys.stdout.write(str(int(time.time() * 1000000000)))
 EOF
     )"
     ;;
   node)
-    _BASHUNIT_CLOCK_NOW_OUT="$(node -e 'process.stdout.write((BigInt(Date.now()) * 1000000n).toString())')"
+    _BASHUNIT_CLOCK_NOW_OUT="$("$_BASHUNIT_CLOCK_PROGRAM" \
+      -e 'process.stdout.write((BigInt(Date.now()) * 1000000n).toString())')"
     ;;
   powershell)
-    _BASHUNIT_CLOCK_NOW_OUT="$(powershell -Command "\
+    _BASHUNIT_CLOCK_NOW_OUT="$("$_BASHUNIT_CLOCK_PROGRAM" -Command "\
         \$unixEpoch = [DateTime]'1970-01-01 00:00:00';\
         \$now = [DateTime]::UtcNow;\
         \$ticksSinceEpoch = (\$now - \$unixEpoch).Ticks;\
@@ -145,11 +161,11 @@ EOF
       ")"
     ;;
   date)
-    _BASHUNIT_CLOCK_NOW_OUT="$(date +%s%N)"
+    _BASHUNIT_CLOCK_NOW_OUT="$("$_BASHUNIT_CLOCK_PROGRAM" +%s%N)"
     ;;
   date-seconds)
     local seconds
-    seconds=$(date +%s)
+    seconds=$("$_BASHUNIT_CLOCK_PROGRAM" +%s)
     _BASHUNIT_CLOCK_NOW_OUT="$((seconds * 1000000000))"
     ;;
   shell)
@@ -184,22 +200,15 @@ function bashunit::clock::shell_time() {
   # Get time directly from the shell variable EPOCHREALTIME (Bash 5+)
   # No `LC_ALL=C` prefix: the value is expanded before the temporary environment
   # applies, so it cannot normalize the decimal separator (callers accept both),
-  # and that form segfaults inside `$()` on Bash 5.3 macOS (#912).
+  # and that form segfaults inside `$()` on Bash 5.3 macOS.
   [ -n "${EPOCHREALTIME+x}" ] && [ -n "$EPOCHREALTIME" ] && echo "$EPOCHREALTIME"
 }
 
 function bashunit::clock::total_runtime_in_milliseconds() {
-  # Every now_to_slot branch yields an integer nanosecond count, so the whole
-  # sum is integer arithmetic the shell can do itself. It used to go through
-  # math::calculate, i.e. `echo | bc`, and staging that pipe is what failed in
-  # #1271 -- leaving the total empty, which the footer then printed as 0ms. A
-  # run's own clock should not depend on a fork it does not need: this is also
-  # one less fork and one less subshell per run.
-  #
-  # The digit guards are not decoration. An unexpected value (a `date` that
-  # printed a literal %N, an interpreter that wrote a warning) would otherwise
-  # reach `$(( ))`, and a bad arithmetic expression is fatal under `set -e`
-  # while the caller is only trying to print a footer.
+  # Clock slots contain integer nanoseconds, so calculate the total without a
+  # subshell or external process. Guard digits before arithmetic because date
+  # can print a literal %N and interpreters can emit warnings. Invalid arithmetic
+  # must not abort a set -e caller while it prints the footer.
   bashunit::clock::now_to_slot || {
     echo ""
     return

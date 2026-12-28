@@ -31,6 +31,8 @@ Replace a callable's output with a here-string for a single line:
 bashunit::mock uname <<< "Linux"
 ```
 
+The text is returned as written: quotes, `$`, backticks and `$(...)` are printed, not run. Trailing blank lines are dropped. To build the output when the mock is called, from its arguments or variables, use the `bashunit::mock <command> <implementation>` form above.
+
 For multi-line output rely on a here-document:
 
 ```bash
@@ -122,6 +124,21 @@ test_example() {
 ```
 :::
 
+### Mocking `read`
+
+Mock `read` to fake user input. The double answers your code only: bashunit keeps reading with the real `read`, also inside a helper of yours whose name starts with `bashunit::`.
+
+```bash
+function ask_name() { read -r name; echo "Hello $name"; }
+function answer_ada() { eval "$2=Ada"; }
+
+function test_greets_the_user() {
+  bashunit::mock read answer_ada
+
+  assert_same "Hello Ada" "$(ask_name)"
+}
+```
+
 ## bashunit::mock_sequence
 > `bashunit::mock_sequence "command" <answer> [<answer>…]`
 
@@ -195,7 +212,8 @@ function test_example() {
 You rarely need to call it, because doubles are cleaned up for you:
 
 - A double created **inside a test** is removed after that test. There is no need to unmock in `tear_down`, and nothing leaks into the next test.
-- A double created in **`set_up_before_script`** stays in place for every test in the file — that is the point of declaring it there.
+- A double created in **`set_up_before_script`** stays in place for every test in the file, and ends with the file.
+- A double created in a [bootstrap file](/configuration#bootstrap) is there in every file. When a test file replaces or removes it, that ends with the file, too.
 
 Each test runs in its own subshell, so `bashunit::unmock` only affects the test that calls it. Calling it on a `set_up_before_script` double suspends that double for the current test; the following tests still see it.
 
@@ -240,6 +258,8 @@ Notes:
   allowlist covers `awk`, `sed`, `grep`, `cat`, `date`, `mktemp`, `git` and
   friends. The point is to constrain the test's reach to *services*, not to
   take coreutils away from it.
+- Assertions work without an entry in the list. `assert_json_equals` starts the
+  real `jq`, also when the test itself may not call it.
 - `--sandbox-allow curl,jq` widens the allowlist; the flag is repeatable.
 - `bashunit::unmock curl` inside a sandboxed test puts the block back, rather
   than handing the test the real command.
@@ -282,7 +302,7 @@ When a call assertion fails, the recorded calls are printed below the failure, s
       2: second
 ```
 
-Long logs stop after 10 entries and end with `… and N more`.
+Long logs stop after 10 entries and end with `… and N more`. Calls with more than 500 characters are cut.
 :::
 
 ::: tip Call assertions require a registered spy
@@ -291,7 +311,7 @@ Every `assert_have_been_called*` / `assert_not_called` assertion fails when the 
 ```
 ✗ Failed: My test
     Expected 'tuoch'
-    was never registered as a spy; call it first with 'bashunit::spy tuoch'
+    to be a spy; create it first with 'bashunit::spy tuoch'
 ```
 
 Without that check a typo would report zero calls, so `assert_not_called tuoch` would pass while asserting nothing. Spies are cleared between tests, so spy inside the test that asserts on them.
@@ -485,8 +505,7 @@ function test_a_dry_run_deletes_nothing() {
 ```[Output]
 ✗ Failed: A dry run deletes nothing
     Expected 'rm'
-    to have never been called
-    actual '1 time'
+    to never have been called, but it was called once
     Recorded calls to 'rm' (1):
       1: -rf /tmp/build
 ```

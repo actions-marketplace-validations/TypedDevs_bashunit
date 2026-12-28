@@ -223,9 +223,69 @@ function test_ansi_quoted_provider_values_keep_control_characters_next_to_metach
   esac
 }
 
+function provide_control_characters_with_signs_of_the_shell() {
+  bashunit::data_set color $'\033[31mred\033[0m & blue' last
+  bashunit::data_set all $'\a\b\f\v\r\t\n\'"\\ | ; *' last
+}
+
+# For a row with such a sign, bashunit reads the values itself.
+# @data_provider provide_control_characters_with_signs_of_the_shell
+function test_a_provider_value_keeps_control_characters_with_signs_of_the_shell() {
+  case "$1" in
+  color) assert_same $'\033[31mred\033[0m & blue' "$2" ;;
+  all) assert_same $'\a\b\f\v\r\t\n\'"\\ | ; *' "$2" ;;
+  esac
+  assert_same last "$3"
+}
+
 function test_ansi_quoted_parser_values_keep_carriage_returns_next_to_metacharacters() {
   local hash_input="\$'first\\r#fff' ''"
   local parentheses_input="\$'first\\r(round)' ''"
   assert_same "Zmlyc3QNI2ZmZg==" "$(bashunit::runner::parse_data_provider_args "$hash_input")"
   assert_same "Zmlyc3QNKHJvdW5kKQ==" "$(bashunit::runner::parse_data_provider_args "$parentheses_input")"
+}
+
+# In Bash 5.0 to 5.2 with a UTF-8 locale, `read` takes what is behind the start of a letter
+# for a part of it: the end of a value or of a row.
+# @data_provider provide_values_with_a_byte_of_latin_1
+function test_a_byte_that_is_not_utf_8_does_not_hide_the_next_value() {
+  assert_same $'caf\351 two 3' "$1 $2 $#"
+}
+
+function provide_values_with_a_byte_of_latin_1() {
+  bashunit::data_set $'caf\351' two $'a\303'
+}
+
+function test_a_byte_that_is_not_utf_8_does_not_hide_the_next_row() {
+  local dir mode
+  dir="$(bashunit::temp_dir)"
+  printf '%s\n' '# @data_provider provide_rows' 'function test_row() { assert_same 1 "$#"; }' \
+    "function provide_rows() { printf 'caf\\351\\n'; echo two; printf 'a\\303\\n'; }" >"$dir/a_test.sh"
+
+  for mode in --no-parallel --parallel; do
+    assert_contains "Tests:      3 passed, 3 total" "$(run_bashunit --no-color "$mode" "$dir/a_test.sh")"
+  done
+}
+
+# @data_provider provide_tildes
+function test_a_tilde_in_a_provider_value_is_not_the_home_folder() {
+  assert_same '~|~/a|a=~/b|x:~|a~' "$1|$2|$3|$4|$5"
+}
+
+function provide_tildes() {
+  # shellcheck disable=SC2088 # It has to stay as it is.
+  bashunit::data_set '~' '~/a' 'a=~/b' 'x:~' 'a~'
+}
+
+# @data_provider provide_empty_values_at_the_end
+function test_empty_values_at_the_end_arrive() {
+  assert_same 3 "$#"
+  assert_empty "$2$3"
+}
+
+function provide_empty_values_at_the_end() {
+  bashunit::data_set a '' ''
+  bashunit::data_set '' '' ''
+  bashunit::data_set $'\n*' '' ''
+  bashunit::data_set $'\t;' '' ''
 }

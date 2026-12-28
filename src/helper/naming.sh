@@ -3,57 +3,27 @@
 # Resolving and normalising test-function and variable names.
 
 
-#
-# Walks up the call stack to find the first function that looks like a test function.
-# A test function is one that starts with "test_" or "test" (camelCase).
-# If no test function is found, falls back to the caller of the assertion function.
-# Arguments: $1 - optional fallback depth (default: 2, i.e., the caller of the assertion)
-# Returns: the test function name, or fallback function name
-#
 _BASHUNIT_HELPER_TESTFN_OUT=""
 
-
-#
-# Return-slot variant of find_test_function_name: writes the result into
-# _BASHUNIT_HELPER_TESTFN_OUT with no fork. Must be called at the SAME stack
-# depth the echoing version would be captured at, so the fallback_depth default
-# keeps pointing at the caller of the assertion (see the echoing wrapper below).
-#
+# Walks up the call stack to the first function that looks like a test, which starts with
+# "test_" or "test" (camelCase). Without one, as in a hook, it is the first function behind
+# the caller that is not part of bashunit.
 function bashunit::helper::find_test_function_name_to_slot() {
-  local fallback_depth="${1:-2}"
   local i
   for ((i = 0; i < ${#FUNCNAME[@]}; i++)); do
-    local fn="${FUNCNAME[$i]}"
-    case "$fn" in
-    test_* | test[A-Z]*)
-      _BASHUNIT_HELPER_TESTFN_OUT=$fn
-      return
-      ;;
+    _BASHUNIT_HELPER_TESTFN_OUT=${FUNCNAME[$i]}
+    case "$_BASHUNIT_HELPER_TESTFN_OUT" in
+    test_* | test[A-Z]*) return ;;
     esac
   done
-  _BASHUNIT_HELPER_TESTFN_OUT=${FUNCNAME[$fallback_depth]:-}
-}
-
-
-function bashunit::helper::find_test_function_name() {
-  local fallback_depth="${1:-2}"
-  local i
-  for ((i = 0; i < ${#FUNCNAME[@]}; i++)); do
-    local fn="${FUNCNAME[$i]}"
-    # Check if function starts with "test_" or "test" followed by uppercase.
-    # Pure-bash globs avoid forking echo+grep on every call-stack frame (hot path).
-    case "$fn" in
-    test_* | test[A-Z]*)
-      echo "$fn"
-      return
-      ;;
+  for ((i = 2; i < ${#FUNCNAME[@]}; i++)); do
+    _BASHUNIT_HELPER_TESTFN_OUT=${FUNCNAME[$i]}
+    case "$_BASHUNIT_HELPER_TESTFN_OUT" in
+    bashunit::*) ;;
+    *) return ;;
     esac
   done
-  # No test function found, use fallback (caller of the assertion)
-  # FUNCNAME[0] = bashunit::helper::find_test_function_name
-  # FUNCNAME[1] = the assertion function (e.g., assert_same)
-  # FUNCNAME[2] = caller of the assertion
-  echo "${FUNCNAME[$fallback_depth]:-}"
+  _BASHUNIT_HELPER_TESTFN_OUT=""
 }
 
 # Arguments: $1 - eg: "test_some_logic_camelCase"
@@ -73,7 +43,7 @@ function bashunit::helper::normalize_test_function_name_to_slot() {
   local interpolated_fn_name="${2-}"
 
   # Read the reserved-namespace state globals directly (the accessors just echo
-  # them) to avoid a nested subshell fork on this per-test hot path (#764).
+  # them) to avoid a nested subshell fork on this per-test hot path.
   local custom_title="${_BASHUNIT_TEST_TITLE:-}"
   if [ -n "$custom_title" ]; then
     _BASHUNIT_HELPER_NORMALIZED_OUT=$custom_title
@@ -171,19 +141,26 @@ function bashunit::helper::interpolate_function_name() {
 }
 
 
-# Return-slot variant of normalize_variable_name: writes the result into
+_BASHUNIT_HELPER_VARNAME_OUT=""
+
+# What the name of a variable can have. Spelled out, because a range such as a-z also has
+# an ñ in some languages.
+_BASHUNIT_HELPER_LETTERS=abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ_
+_BASHUNIT_HELPER_NAME_CHARACTERS=${_BASHUNIT_HELPER_LETTERS}0123456789
+
+# Turns a text into the name of a variable. Writes it into
 # _BASHUNIT_HELPER_VARNAME_OUT with no fork, for hot-path callers that would
 # otherwise capture it with a command substitution (e.g. snapshot path
 # resolution, which calls it twice per assertion).
 function bashunit::helper::normalize_variable_name_to_slot() {
   local input_string="$1"
-  local normalized_string="${input_string//[^a-zA-Z0-9_]/_}"
+  local normalized_string="${input_string//[!$_BASHUNIT_HELPER_NAME_CHARACTERS]/_}"
 
   # First character must be alpha or underscore. Empty string also gets a `_`
   # prefix to satisfy the same identifier rule. Uses pure-bash globbing to
   # avoid a per-call grep fork (called once per test via generate_id).
   case "${normalized_string:0:1}" in
-  [a-zA-Z_]) ;;
+  [$_BASHUNIT_HELPER_LETTERS]) ;;
   *) normalized_string="_$normalized_string" ;;
   esac
 
@@ -191,25 +168,10 @@ function bashunit::helper::normalize_variable_name_to_slot() {
 }
 
 
-function bashunit::helper::normalize_variable_name() {
-  bashunit::helper::normalize_variable_name_to_slot "$1"
-  builtin echo "$_BASHUNIT_HELPER_VARNAME_OUT"
+_BASHUNIT_HELPER_TEST_ID_OUT=""
+function bashunit::helper::test_id_to_slot() {
+  local id_function="$2"
+  id_function="${id_function//[%]/%25}"
+  id_function="${id_function//:/%3A}"
+  _BASHUNIT_HELPER_TEST_ID_OUT="$1::$id_function"
 }
-
-# Provider map for the most recently scanned script. Scanning a file once and
-# caching the test-function -> provider-function pairs replaces a per-test
-# grep+sed fork with a pure-bash lookup on the hot path (issue #763).
-_BASHUNIT_PROVIDER_MAP_SCRIPT=""
-_BASHUNIT_PROVIDER_MAP_FNS=()
-_BASHUNIT_PROVIDER_MAP_PROVIDERS=()
-_BASHUNIT_PROVIDER_FN_OUT=""
-# Set true when the scanned file carries the "# bashunit: no-parallel-tests"
-# opt-out; detected in the same awk pass to avoid a per-file grep fork (#774).
-_BASHUNIT_PROVIDER_MAP_NO_PARALLEL=false
-# Every function the scanned file defines at column 0, space-separated, and
-# whether the file could also define one out of the scan's sight. The header
-# counts a file's tests from these instead of sourcing it a second time and
-# re-running its providers (#1347).
-_BASHUNIT_PROVIDER_MAP_TEST_FNS=""
-_BASHUNIT_PROVIDER_MAP_DYNAMIC=false
-

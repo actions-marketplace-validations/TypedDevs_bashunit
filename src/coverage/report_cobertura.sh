@@ -13,7 +13,7 @@
 # "the matched text", so that spelling yields `<lt;` there while producing
 # `&lt;` on 3.2, and escaping it for 5.2 emits a literal backslash on 3.2. There
 # is no spelling correct across the supported range, which is why report_html.sh
-# escapes through sed too (#1096, #1254).
+# escapes through sed too.
 #
 # The `case` keeps it fork-free for the paths that need nothing, which is nearly
 # all of them -- this runs once per file and once per package. The result goes
@@ -55,7 +55,7 @@ function bashunit::coverage::report_cobertura() {
   mkdir -p "$(dirname "$output_file")"
 
   local timestamp
-  timestamp=$(date +%s)
+  timestamp=$(bashunit::dependencies::run date +%s)
 
   # Package accumulators, grouped by the dotted directory of the repo-relative
   # path. Parallel indexed arrays instead of declare -A (Bash 3.0): the lookup

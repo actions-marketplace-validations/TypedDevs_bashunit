@@ -34,9 +34,8 @@ _BASHUNIT_SUITE_ARGS_OUT=""
 # Arguments: $1 - file, $2 - what is wrong, $3 - the offending line
 ##
 function bashunit::suites::_abort() {
-  printf "%sError: %s in %s: '%s'.%s\n" \
-    "${_BASHUNIT_COLOR_FAILED:-}" "$2" "$1" "$3" "${_BASHUNIT_COLOR_DEFAULT:-}" >&2
-  exit 1
+  bashunit::main::abort_argument_error "%sError: %s in %s: '%s'.%s\n" \
+    "${_BASHUNIT_COLOR_FAILED:-}" "$2" "$1" "$3" "${_BASHUNIT_COLOR_DEFAULT:-}"
 }
 
 ##
@@ -162,9 +161,7 @@ $entry"
 function bashunit::suites::names() {
   local i=0
   local total=${#_BASHUNIT_SUITE_NAMES[@]}
-  # Two sections with the same name printed it twice, here and in the
-  # unknown-suite error (#1131). resolve() returns the first match, so the
-  # first occurrence is the one that exists as far as a run is concerned.
+  # resolve() uses the first section with a name, so list each name once.
   local seen=""
   local name
   while [ "$i" -lt "$total" ]; do
@@ -206,7 +203,6 @@ function bashunit::suites::resolve() {
   if [ -z "$defined" ]; then
     defined="none defined in .bashunitrc"
   fi
-  printf "%sError: unknown suite '%s'. Defined: %s.%s\n" \
-    "${_BASHUNIT_COLOR_FAILED:-}" "$wanted" "$defined" "${_BASHUNIT_COLOR_DEFAULT:-}" >&2
-  exit 1
+  bashunit::main::abort_argument_error "%sError: unknown suite '%s'. Defined: %s.%s\n" \
+    "${_BASHUNIT_COLOR_FAILED:-}" "$wanted" "$defined" "${_BASHUNIT_COLOR_DEFAULT:-}"
 }

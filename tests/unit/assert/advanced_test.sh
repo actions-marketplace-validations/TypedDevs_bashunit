@@ -9,7 +9,7 @@ function test_successful_assert_not_empty() {
 
 function test_unsuccessful_assert_not_empty() {
   assert_same \
-    "$(bashunit::console_results::print_failed_test "Unsuccessful assert not empty" "to not be empty" "but got " "")" \
+    "$(bashunit::console_results::print_failed_test "Unsuccessful assert not empty" "" "to not be empty")" \
     "$(assert_not_empty "")"
 }
 
@@ -78,14 +78,14 @@ function test_unsuccessful_assert_command_available_names_command() {
   assert_same \
     "$(bashunit::console_results::print_failed_test \
       "Unsuccessful assert command available names command" \
-      "$command_name" "to be available but was" "not found")" \
+      "$command_name" "to be available, but it was not found")" \
     "$(assert_command_available "$command_name")"
 }
 
 function test_unsuccessful_assert_command_available_with_custom_label() {
   assert_same \
     "$(bashunit::console_results::print_failed_test "my custom label" \
-      "bashunit_command_that_does_not_exist" "to be available but was" "not found")" \
+      "bashunit_command_that_does_not_exist" "to be available, but it was not found")" \
     "$(assert_command_available "bashunit_command_that_does_not_exist" "my custom label")"
 }
 
@@ -188,7 +188,7 @@ function test_unsuccessful_assert_array_length() {
 
   assert_same \
     "$(bashunit::console_results::print_failed_test \
-    "Unsuccessful assert array length" "Ubuntu 123 Linux Mint" "to have length 2" "but got 3")" \
+    "Unsuccessful assert array length" "Ubuntu 123 Linux Mint" "to have length 2, but it has 3")" \
     "$(assert_array_length 2 "${distros[@]}")"
 }
 
@@ -257,10 +257,17 @@ function test_successful_assert_line_count_multiline_with_new_lines() {
   assert_empty "$(assert_line_count 10 "$multiline_str")"
 }
 
+# In Bash 5.0 to 5.2 with a UTF-8 locale, `read` takes the line end for a part of a letter.
+function test_successful_assert_line_count_with_bytes_that_are_not_utf_8() {
+  assert_empty "$(assert_line_count 3 $'caf\351\ntwo\na\303')"
+  # Without any other program.
+  assert_empty "$(export PATH=/none && assert_line_count 2 $'ñ\ntwo')"
+}
+
 function test_unsuccessful_assert_line_count() {
   assert_same \
     "$(bashunit::console_results::print_failed_test \
-    "Unsuccessful assert line count" "one_line_string" "to contain number of lines equal to" "10" "but found" "1")" \
+    "Unsuccessful assert line count" "one_line_string" "to have a line count of 10, but it has 1")" \
     "$(assert_line_count 10 "one_line_string")"
 }
 
@@ -395,4 +402,53 @@ function test_successful_assert_exec_interactive_prompt_flow() {
     --stdout-contains "Your name is Chemaclass and you prefer Phel-Lang." \
     --stdout-not-contains "Delphi" \
     --exit 0)"
+}
+
+# On Bash 3 a text of this size took minutes.
+function test_assertions_are_fast_for_a_long_text() {
+  local text="one line of a long text that a command printed" _
+  for _ in 1 2 3 4 5 6 7 8 9 10 11 12; do
+    text="$text"$'\n'"$text"
+  done
+
+  measure_cpu assert_contains "a long text" "$text"
+  assert_less_than 5 "$CPU_SECONDS"
+
+  measure_cpu assert_line_count 4096 "$text"
+  assert_less_than 5 "$CPU_SECONDS"
+}
+
+function test_assert_line_count_counts_escaped_and_blank_lines() {
+  assert_empty "$(assert_line_count 6 $'one\\ntwo\n\n\\n\nlast')"
+}
+
+# On Bash 3.2, the subshells of a shell that has used RANDOM start with the same number.
+function test_an_assert_exec_can_run_inside_another_one() {
+  : "$RANDOM"
+
+  assert_exec 'assert_exec "echo in" --stdout in; echo out' --stdout out
+}
+
+function test_several_assert_exec_can_run_at_the_same_time() {
+  : "$RANDOM"
+  local i
+  for i in 1 2 3; do
+    (assert_exec "sleep 0.2; echo $i" --stdout "$i") &
+  done
+
+  wait
+}
+
+function test_assert_exec_works_with_noclobber() {
+  set -C
+
+  assert_exec "cat; echo err >&2" --stdin in --stdout in --stderr err
+}
+
+# Without the file, the command never ran, and the status of the failed redirect was its own.
+function test_assert_exec_fails_when_it_has_no_file_for_the_output() {
+  # shellcheck disable=SC2034 # The assertion uses it.
+  local MKTEMP=false
+
+  assert_assertion_fails assert_exec "exit 1" --exit 1
 }

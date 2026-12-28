@@ -6,7 +6,9 @@ function assert_directory_exists() {
   local expected="$1"
 
   if [ ! -d "$expected" ]; then
-    bashunit::assert::fail_with "${2:-}" "${expected}" "to exist but" "do not exist"
+    local reason="to exist, but it does not"
+    [ ! -e "$expected" ] || reason="to be a directory, but it is not"
+    bashunit::assert::fail_with "${2:-}" "${expected}" "$reason"
     return
   fi
 
@@ -19,7 +21,7 @@ function assert_directory_not_exists() {
   local expected="$1"
 
   if [ -d "$expected" ]; then
-    bashunit::assert::fail_with "${2:-}" "${expected}" "to not exist but" "the directory exists"
+    bashunit::assert::fail_with "${2:-}" "${expected}" "to not exist, but it does"
     return
   fi
 
@@ -32,7 +34,9 @@ function assert_is_directory() {
   local expected="$1"
 
   if [ ! -d "$expected" ]; then
-    bashunit::assert::fail_with "${2:-}" "${expected}" "to be a directory" "but is not a directory"
+    local reason="to be a directory, but it does not exist"
+    [ ! -e "$expected" ] || reason="to be a directory, but it is not"
+    bashunit::assert::fail_with "${2:-}" "${expected}" "$reason"
     return
   fi
 
@@ -44,8 +48,12 @@ function assert_is_directory_empty() {
 
   local expected="$1"
 
-  if [ ! -d "$expected" ] || [ -n "$(ls -A "$expected")" ]; then
-    bashunit::assert::fail_with "${2:-}" "${expected}" "to be empty" "but is not empty"
+  bashunit::assert::wrong_path_to_slot directory "$expected"
+  local entries
+  if [ -n "$_BASHUNIT_ASSERT_WRONG_PATH_OUT" ] ||
+    ! entries=$(bashunit::dependencies::run ls -A "$expected") || [ -n "$entries" ]; then
+    bashunit::assert::fail_with "${2:-}" "${expected}" \
+      "to be empty, ${_BASHUNIT_ASSERT_WRONG_PATH_OUT:-but it is not}"
     return
   fi
 
@@ -57,8 +65,10 @@ function assert_is_directory_not_empty() {
 
   local expected="$1"
 
-  if [ ! -d "$expected" ] || [ -z "$(ls -A "$expected")" ]; then
-    bashunit::assert::fail_with "${2:-}" "${expected}" "to not be empty" "but is empty"
+  bashunit::assert::wrong_path_to_slot directory "$expected"
+  if [ -n "$_BASHUNIT_ASSERT_WRONG_PATH_OUT" ] || [ -z "$(bashunit::dependencies::run ls -A "$expected")" ]; then
+    bashunit::assert::fail_with "${2:-}" "${expected}" \
+      "to not be empty, ${_BASHUNIT_ASSERT_WRONG_PATH_OUT:-but it is}"
     return
   fi
 
@@ -70,8 +80,10 @@ function assert_is_directory_readable() {
 
   local expected="$1"
 
-  if [ ! -d "$expected" ] || [ ! -r "$expected" ] || [ ! -x "$expected" ]; then
-    bashunit::assert::fail_with "${2:-}" "${expected}" "to be readable" "but is not readable"
+  bashunit::assert::wrong_path_to_slot directory "$expected"
+  if [ -n "$_BASHUNIT_ASSERT_WRONG_PATH_OUT" ] || [ ! -r "$expected" ] || [ ! -x "$expected" ]; then
+    bashunit::assert::fail_with "${2:-}" "${expected}" \
+      "to be readable, ${_BASHUNIT_ASSERT_WRONG_PATH_OUT:-but it is not}"
     return
   fi
 
@@ -83,8 +95,10 @@ function assert_is_directory_not_readable() {
 
   local expected="$1"
 
-  if [ ! -d "$expected" ] || { [ -r "$expected" ] && [ -x "$expected" ]; }; then
-    bashunit::assert::fail_with "${2:-}" "${expected}" "to be not readable" "but is readable"
+  bashunit::assert::wrong_path_to_slot directory "$expected"
+  if [ -n "$_BASHUNIT_ASSERT_WRONG_PATH_OUT" ] || { [ -r "$expected" ] && [ -x "$expected" ]; }; then
+    bashunit::assert::fail_with "${2:-}" "${expected}" \
+      "to not be readable, ${_BASHUNIT_ASSERT_WRONG_PATH_OUT:-but it is}"
     return
   fi
 
@@ -96,8 +110,10 @@ function assert_is_directory_writable() {
 
   local expected="$1"
 
-  if [ ! -d "$expected" ] || [ ! -w "$expected" ]; then
-    bashunit::assert::fail_with "${2:-}" "${expected}" "to be writable" "but is not writable"
+  bashunit::assert::wrong_path_to_slot directory "$expected"
+  if [ -n "$_BASHUNIT_ASSERT_WRONG_PATH_OUT" ] || [ ! -w "$expected" ]; then
+    bashunit::assert::fail_with "${2:-}" "${expected}" \
+      "to be writable, ${_BASHUNIT_ASSERT_WRONG_PATH_OUT:-but it is not}"
     return
   fi
 
@@ -109,8 +125,10 @@ function assert_is_directory_not_writable() {
 
   local expected="$1"
 
-  if [ ! -d "$expected" ] || [ -w "$expected" ]; then
-    bashunit::assert::fail_with "${2:-}" "${expected}" "to be not writable" "but is writable"
+  bashunit::assert::wrong_path_to_slot directory "$expected"
+  if [ -n "$_BASHUNIT_ASSERT_WRONG_PATH_OUT" ] || [ -w "$expected" ]; then
+    bashunit::assert::fail_with "${2:-}" "${expected}" \
+      "to not be writable, ${_BASHUNIT_ASSERT_WRONG_PATH_OUT:-but it is}"
     return
   fi
 

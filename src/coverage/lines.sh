@@ -3,21 +3,43 @@
 # Static line classification and reading recorded hit data.
 
 
-# Check if a line is executable (used by get_executable_lines and report_lcov)
-#
-# Every tracked line is classified twice per run (once by precompute_file_stats,
-# once by report_lcov), so this is the report phase's hottest path and stays
-# fork-free. It used to fall back to one `grep -E` per unclassified line against
-# a combined regex; 286 source lines cost 1055 grep forks and roughly half of a
-# `--coverage` run's wall time (#1005). The pure-Bash rules below reproduce that
-# regex exactly, quirks included — see the comments on the individual cases.
-#
-# Non-executable lines are: comments and the shebang, brace-only lines, a bare
-# line continuation, control-flow keywords, loop terminators with a redirection
-# or pipe, function declarations, and case patterns.
-#
-# Arguments: line content, line number
-# Returns: 0 if executable, 1 if not
+# Whether a line only declares a function, with at most the start of the body and a comment
+# behind it. The awk rules have the same as bu_declared.
+# Arguments: $1 - the line, without blanks around it
+function bashunit::coverage::is_declaration() {
+  local body=$1 has_keyword=false
+  case "$body" in
+  function[[:space:]]*)
+    has_keyword=true
+    body=${body#function}
+    body=${body#"${body%%[![:space:]]*}"}
+    ;;
+  esac
+  local name=${body%%[[:space:]()\{\}\#;\&|<>=\$\`\"\'\\]*}
+  [ -n "$name" ] || return 1
+  body=${body#"$name"}
+  body=${body#"${body%%[![:space:]]*}"}
+  case "$body" in
+  '()'*) body=${body#'()'} ;;
+  *) [ "$has_keyword" = true ] || return 1 ;;
+  esac
+  body=${body#"${body%%[![:space:]]*}"}
+  case "$body" in
+  '{'[[:space:]]* | '('[[:space:]]*)
+    body=${body#?}
+    case "${body#"${body%%[![:space:]]*}"}" in '#'*) return 0 ;; esac
+    return 1
+    ;;
+  '' | '{' | '(' | '#'*) return 0 ;;
+  esac
+  return 1
+}
+
+# Classify executable lines without forking on the report's per-line path.
+# The rules match the awk classifier, including the documented edge cases.
+# Exclude comments, shebangs, brace-only lines, bare continuations, control-flow
+# keywords, redirected loop terminators, function declarations and case patterns.
+# Arguments are line content and line number. Return 0 when executable, 1 otherwise.
 function bashunit::coverage::is_executable_line() {
   local line="$1"
   local lineno="$2"
@@ -57,53 +79,13 @@ function bashunit::coverage::is_executable_line() {
     ;;
   esac
 
-  # Function declarations: `[function ]name()` with an optional trailing `{`.
-  # No trailing comment is allowed, matching the pattern this replaced.
   case "$trimmed" in
-  *'()'*)
-    local fn_rest="$trimmed"
-    case "$fn_rest" in
-    'function'[[:space:]]*)
-      fn_rest="${fn_rest#function}"
-      fn_rest="${fn_rest#"${fn_rest%%[![:space:]]*}"}"
-      ;;
-    esac
-    case "$fn_rest" in
-    *'{')
-      fn_rest="${fn_rest%'{'}"
-      fn_rest="${fn_rest%"${fn_rest##*[![:space:]]}"}"
-      ;;
-    esac
-    case "$fn_rest" in
-    *'()')
-      local fn_name="${fn_rest%'()'}"
-      fn_name="${fn_name%"${fn_name##*[![:space:]]}"}"
-      case "$fn_name" in
-      [a-zA-Z_]*)
-        case "${fn_name#?}" in
-        *[!a-zA-Z0-9_:]*) : ;;
-        *) return 1 ;;
-        esac
-        ;;
-      esac
-      ;;
-    esac
-    ;;
+  function[[:space:]]* | *'()'*) ! bashunit::coverage::is_declaration "$trimmed" || return 1 ;;
   esac
 
-  # Case patterns: something, then `)`, then end of line or a comment —
-  # `--option)`, `*) # note`. A case arm is a decision, and the decision is
-  # already accounted for by branch coverage, so an arm line counts as
-  # non-executable.
-  #
-  # The `)` has to actually close an arm. Any `(` earlier on the line means it
-  # closes that instead -- `x=$(foo)`, `((i++))`, `cmd <(sub)` -- and those are
-  # statements. The rule this replaced asked a different question: its leading
-  # segment was spelled `[^\)]+`, and inside a POSIX bracket expression a
-  # backslash is a literal member of the set, so a backslash anywhere before
-  # the `)` suppressed the match. That made `x=$(foo)` non-executable while
-  # `x=$(printf '%s\n')` was executable, and dropped 236 real statements of
-  # this repo's own src/ out of every denominator (#1055).
+  # A case arm ends with ) followed by whitespace or a comment. Its decision is
+  # counted by branch coverage. An earlier ( means ) closes a statement instead,
+  # as in x=$(foo), ((i++)) or cmd <(sub). Backslashes must not affect that choice.
   case "$line" in
   *')'*)
     local cp_before="${line%%')'*}"
@@ -204,42 +186,22 @@ function bashunit::coverage::compute_file_coverage() {
   echo "${executable}:${hit}"
 }
 
-# Detect whether a source line ends with a Bash line-continuation, i.e. an
-# odd number of unescaped trailing backslashes with no trailing whitespace.
-# Comment lines never continue. Used to propagate coverage hits from a
-# statement's starting line to its continuation lines (see #722).
-function bashunit::coverage::_ends_with_continuation() {
-  local line="$1"
-  local lead="${line#"${line%%[![:space:]]*}"}"
-  case "$lead" in '#'*) return 1 ;; esac
-  local trailing="${line##*[!\\]}"
-  case "$line" in *[!\\]*) : ;; *) trailing="$line" ;; esac
-  [ $((${#trailing} % 2)) -eq 1 ]
-}
-
-# The multi-line statement scanner (#1338).
-#
-# A backslash chain is not the only way one statement covers several physical
-# lines, and the DEBUG trap reports the whole statement on ONE of them -- which
-# one depends on the Bash version. For `local commands=(` .. `)`, Bash 3.2
-# reports the closing `)` (a line the classifier calls non-executable, so the
-# hit was discarded entirely) and Bash 5.x reports the opening line. Either way
-# the rest of the statement read as uncovered.
-#
-# So the reader needs to know which lines belong to one statement. This is a
-# small shell lexer: it consumes a line at a time and carries its state forward,
-# the way the classifier consumes a line at a time without one.
+# Group physical lines belonging to one statement. Bash 3.2 reports an array
+# literal at its closing ), while Bash 5 reports its opening line. Either hit
+# must cover the entire span. The lexer carries quote and heredoc state across
+# lines to find those spans.
 #
 # The state is a stack of open contexts, innermost last, one character each:
 #
 #   S  a single-quoted string      D  a double-quoted string
+#   E  a string in $'..', where a backslash escapes the quote
 #   A  an array literal `name=(`   C  a command/process substitution
 #   R  an arithmetic parenthesis  P  any other parenthesis
 #   Q  a case awaiting its subject H  a case header after its subject
 #   K  a case expecting a pattern B  a case arm body
 #
 # plus a pending heredoc delimiter. A line is *open* -- the statement continues
-# onto the next line -- when the stack holds an S, D or A, when a heredoc is
+# onto the next line -- when the stack holds an S, E, D or A, when a heredoc is
 # pending, or when it ends with a backslash continuation.
 #
 # C, R and P deliberately do NOT open a span. The lines inside a multi-line `$( )`
@@ -364,27 +326,25 @@ function bashunit::coverage::scan_line() {
     esac
   fi
 
-  # A local copy, written back once: the global's name is longer than most of
-  # the statements that touch it.
   local rest="$line" prev="" head tail char top words token
   while [ -n "$rest" ]; do
     top="${stack#"${stack%?}"}"
     case "$top" in
     'S') head="${rest%%[\']*}" ;;
+    'E') head="${rest%%[\'\\]*}" ;;
     'D') head="${rest%%[\"\\$]*}" ;;
     *) head="${rest%%[\'\"\\#()<;&|]*}" ;;
     esac
 
-    # `prev` is what sits immediately left of the character we stopped on: it is
-    # the last character of the skipped text, or -- when nothing was skipped --
-    # the character the previous iteration stopped on.
+    # `prev` is the character on the left: the last one of the skipped text, or
+    # the one where the previous iteration stopped.
     [ -n "$head" ] && prev="${head#"${head%?}"}"
 
     # Reserved words only have meaning at a shell command boundary. Consume
     # just enough ordinary text to find case/in/esac in source order; quoted
     # words and comments never reach this branch. Keeping case phases on the
     # syntax stack prevents an arm delimiter from closing a C below it.
-    if [ "$command_start" -eq 1 ] && [ "$top" != 'S' ] &&
+    if [ "$command_start" -eq 1 ] && [ "$top" != 'S' ] && [ "$top" != 'E' ] &&
       [ "$top" != 'D' ] && [ "$top" != 'A' ] && [ "$top" != 'R' ]; then
       words="$head"
       while [ "$command_start" -eq 1 ] && [ -n "$words" ]; do
@@ -433,8 +393,9 @@ function bashunit::coverage::scan_line() {
     rest="${tail#?}"
     top="${stack#"${stack%?}"}"
 
-    # Nothing but the closing quote is reported inside `'..'`.
-    if [ "$top" = 'S' ]; then
+    # Inside `'..'` only the closing quote is reported, inside `$'..'` also an escape.
+    if [ "$top" = 'E' ] && [ "$char" != "'" ]; then rest="${rest#?}" && continue; fi
+    if [ "$top" = 'S' ] || [ "$top" = 'E' ]; then
       stack="${stack%?}"
       case "${stack#"${stack%?}"}" in
       'Q') stack="${stack%?}H"; command_start=1 ;;
@@ -444,13 +405,12 @@ function bashunit::coverage::scan_line() {
       continue
     fi
 
-    # A backslash escapes the next character in both remaining contexts. Inside
-    # `'..'` it is literal, and the branch above has already taken that case.
+    # A backslash makes the next character an ordinary one: `\$'` opens a plain string.
     case "$char" in
     [\\])
       [ -z "$rest" ] && _BASHUNIT_COVERAGE_SCAN_CONTINUES=1
       [ -n "$rest" ] && command_start=0
-      prev="${rest%"${rest#?}"}"
+      prev="$char"
       rest="${rest#?}"
       continue
       ;;
@@ -492,7 +452,8 @@ function bashunit::coverage::scan_line() {
 
     case "$char" in
     "'")
-      stack="${stack}S"
+      head="${head##*[!\$]}"
+      if [ $((${#head} % 2)) -eq 1 ]; then stack="${stack}E"; else stack="${stack}S"; fi
       case "$top" in A | Q | H) : ;; *) command_start=0 ;; esac
       ;;
     '"')
@@ -601,14 +562,14 @@ function bashunit::coverage::scan_is_open() {
   # A substitution starts a new command context even inside a quote or array.
   # Only literals opened INSIDE the innermost substitution may propagate hits.
   case "${_BASHUNIT_COVERAGE_SCAN_STACK##*C}" in
-  *[SDA]*) return 0 ;;
+  *[SEDA]*) return 0 ;;
   esac
   return 1
 }
 
-# Describes the literal spans held by a scanner stack. A command substitution
-# starts a new command depth; S, D and A contexts belong to the depth at which
-# they opened. A parent literal can therefore stay alive while child commands
+# Describes the spans held by a scanner stack. A command substitution starts a
+# new command depth; it and the S, E, D and A contexts belong to the depth at which
+# they opened. A parent statement can therefore stay alive while child commands
 # at a deeper depth remain outside its line membership.
 _BASHUNIT_COVERAGE_SCAN_COMMAND_DEPTH=0
 _BASHUNIT_COVERAGE_SCAN_SPAN_DEPTHS=""
@@ -619,12 +580,12 @@ function bashunit::coverage::_scan_span_state() { # $1 = stack, $2 = continuatio
     char="${stack%"${stack#?}"}"
     stack="${stack#?}"
     case "$char" in
-    C) depth=$((depth + 1)) ;;
-    S | D | A)
+    C | S | E | D | A)
       case " $spans " in
       *" $depth "*) : ;;
       *) spans="${spans:+$spans }$depth" ;;
       esac
+      [ "$char" != C ] || depth=$((depth + 1))
       ;;
     esac
   done
@@ -641,13 +602,8 @@ function bashunit::coverage::_scan_span_state() { # $1 = stack, $2 = continuatio
 # Get all line hits for a file in one pass (performance optimization)
 # Output format: one "lineno:count" per line
 
-# The one-pass hit aggregation, and where each file's block lives.
-#
-# The capture path writes one record per execution event ("<file>:<line>"), so
-# counting used to mean scanning the whole data file per tracked file. One awk
-# pass now groups every record by file and line and writes a small block per
-# file, which the report reads directly: the data file is read once per run
-# instead of once per file.
+# Aggregate execution-event records once per run into file/line hit blocks.
+# Reports read each file's block without rescanning the whole capture.
 _BASHUNIT_COVERAGE_HITS_AGGREGATED=false
 _BASHUNIT_COVERAGE_HITS_FILE_OUT=""
 
@@ -673,17 +629,11 @@ function bashunit::coverage::hits_file_for() {
 # nothing to report on.
 _BASHUNIT_COVERAGE_MANIFEST_OUT=""
 
-##
-# Writes a "<hits block>\t<source>" line per tracked file into $1 under the
-# coverage data dir, for the awk passes that do the whole run in one call
-# (#1088, #1090). The source path comes last so a path holding a tab still
-# reads back whole.
-#
-# Sets _BASHUNIT_COVERAGE_MANIFEST_OUT to the manifest path, or to the empty
-# string when nothing is tracked. Returns 1 when there is nowhere to write it,
-# which is the caller's signal to use the per-file path instead.
-# Arguments: $1 - manifest file name
-##
+# Write <hits block>	<source> pairs for batch coverage passes under the data
+# directory. Put source last so tabs in its path remain intact.
+# Set _BASHUNIT_COVERAGE_MANIFEST_OUT to the path, or empty for no files.
+# Return 1 when unwritable so callers can use the per-file fallback.
+# Argument is the manifest filename.
 function bashunit::coverage::write_batch_manifest() {
   _BASHUNIT_COVERAGE_MANIFEST_OUT=""
 
@@ -773,7 +723,7 @@ function bashunit::coverage::ensure_hits_aggregated() {
 # where the statement starts; backslash continuation lines never receive their
 # own hit. To match the report's expectation that continuation lines are
 # covered, the start line's count is propagated forward across the
-# continuation chain (see #722).
+# continuation chain.
 function bashunit::coverage::get_all_line_hits() {
   local file="$1"
 
@@ -781,12 +731,8 @@ function bashunit::coverage::get_all_line_hits() {
     return
   fi
 
-  # Read this file's counts out of the per-file block the aggregation wrote.
-  # This used to be `grep | cut | sort | uniq -c` over the WHOLE data file, run
-  # once per tracked file: 4 forks and a full scan each, so 484 forks and 121
-  # scans at 121 files (#1057). The aggregation is one awk pass for the run,
-  # triggered by load_hits_by_line in the parent shell; a direct caller of this
-  # function (a unit test) gets it here instead.
+  # Load this file's aggregated block. The parent normally aggregates once.
+  # direct callers, including unit tests, initialize it here.
   bashunit::coverage::ensure_hits_aggregated
 
   local -a counts=()
@@ -819,12 +765,8 @@ function bashunit::coverage::get_all_line_hits() {
   local total=$_i
   [ "$maxln" -gt "$total" ] && total=$maxln
 
-  # Group the lines into statement spans and give every line of a span the
-  # highest count recorded anywhere in it. Span-max rather than a forward carry
-  # because the trap may have attributed the statement to the LAST line of the
-  # span -- which is what Bash 3.2 does with an array literal (#1338). For a
-  # backslash chain, where only the first line can carry a hit, it produces
-  # exactly what the forward carry did (#722).
+  # Give every statement-span line its maximum hit count. Bash 3.2 can attribute
+  # array literals to the closing line. Backslash chains carry the opening hit.
   local idx start=1 max=0 fill h is_open
   local before_stack before_continuations before_depth before_spans after_depth after_spans
   local depth seen was_active is_active member current
@@ -904,26 +846,17 @@ function bashunit::coverage::get_all_line_hits() {
 
   # The for loop's exit status leaks the last `[ -gt ]` test, which is 1 when the
   # final line has no hits; return 0 explicitly so callers under `set -e` (strict
-  # mode) don't treat a successful run as a failure (see #722).
+  # mode) don't treat a successful run as a failure.
   return 0
 }
 
 
-# Populates the shared _BASHUNIT_COVERAGE_HITS_BY_LINE array (sparse, keyed by
-# line number -> hit count) from get_all_line_hits for $1.
-#
-# Seven call sites used to repeat this "while IFS=: read ... done < <(get_all_line_hits)"
-# parse loop into their own `local -a hits_by_line`. Bash 3.0 cannot return an
-# array from a function or pass one by reference, and copying a sparse array
-# with `local -a x=("${src[@]}")` silently renumbers it from 0, which would
-# corrupt the line-number keys -- so this loader writes one shared global
-# instead (return-slot pattern, see bash-style.md). Callers must consume the
-# result before the next call; there is no adjacent-call isolation.
+# Load sparse line-number counts into _BASHUNIT_COVERAGE_HITS_BY_LINE.
+# Bash 3.0 cannot return an array or pass it by reference, and copying with
+# local -a x=("${src[@]}") renumbers sparse keys. Callers must consume this
+# shared slot before the next load.
 declare -a _BASHUNIT_COVERAGE_HITS_BY_LINE
-# Which file the array currently holds. report_lcov loads a file and then calls
-# compute_branch_hits, which used to load the same file again and clobber it;
-# every other report section reloaded it too. Remembering the file makes the
-# repeat a no-op instead of a second pass (#1057).
+# Cache the loaded file so report sections and branch counts can share it.
 _BASHUNIT_COVERAGE_HITS_BY_LINE_FILE=""
 
 function bashunit::coverage::load_hits_by_line() {

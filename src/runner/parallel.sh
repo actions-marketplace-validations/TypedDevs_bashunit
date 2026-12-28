@@ -17,7 +17,7 @@ _BASHUNIT_RUNNER_RUNNING_JOBS_OUT=0
 
 # Counts running background jobs into _BASHUNIT_RUNNER_RUNNING_JOBS_OUT. `jobs -pr`
 # still needs one command substitution, but the line count is pure-bash, so this
-# drops the extra `wc` fork per poll iteration on the parallel hot path (#761).
+# drops the extra `wc` fork per poll iteration on the parallel hot path.
 function bashunit::runner::_count_running_jobs() {
   local running
   running=$(jobs -pr)
@@ -27,6 +27,32 @@ function bashunit::runner::_count_running_jobs() {
   fi
   local newlines="${running//[!$'\n']/}"
   _BASHUNIT_RUNNER_RUNNING_JOBS_OUT=$((${#newlines} + 1))
+}
+
+# Waits for a process in a signal handler. A signal that comes at the moment when Bash 5.3
+# learns of the end of a process makes it forget this end. For such a process, a `wait` returns
+# only when no other child is left, and a later one without a number, also in a hook, never
+# returns and prints an error all the time. The system does not know the process any more.
+# Arguments: $1 - the process, which is a job of its own
+function bashunit::runner::wait_in_handler() {
+  if builtin kill -0 "$1" 2>/dev/null; then
+    wait "$1" 2>/dev/null || true
+  else
+    disown "$1" 2>/dev/null || true
+  fi
+}
+
+# Waits for all jobs of this shell, in a signal handler that has stopped them. `kill` does not
+# help here, because `jobs` names the first process of a pipeline.
+function bashunit::runner::wait_for_jobs_in_handler() {
+  local IFS=$' \t\n' pid status
+  for pid in $(jobs -p); do
+    status=0
+    wait "$pid" 2>/dev/null || status=$?
+    if [ "$status" -eq 127 ]; then
+      disown "$pid" 2>/dev/null || true
+    fi
+  done
 }
 
 function bashunit::runner::wait_for_job_slot() {
@@ -54,7 +80,7 @@ function bashunit::runner::wait_for_job_slot() {
     if [ "$_BASHUNIT_RUNNER_RUNNING_JOBS_OUT" -lt "$max_jobs" ]; then
       break
     fi
-    sleep "$delay"
+    "$_BASHUNIT_SLEEP" "$delay"
     iterations=$((iterations + 1))
     if [ "$iterations" -eq 4 ]; then
       delay="0.1"
@@ -79,7 +105,7 @@ function bashunit::runner::spinner() {
     local i
     for ((i = 0; i < ${#spin_chars}; i++)); do
       printf "\r%s" "${spin_chars:$i:1}"
-      sleep "$delay"
+      "$_BASHUNIT_SLEEP" "$delay"
     done
   done
 }

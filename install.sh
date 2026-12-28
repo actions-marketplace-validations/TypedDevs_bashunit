@@ -1,7 +1,12 @@
 #!/usr/bin/env bash
 # Fail fast: no step after a failed download/clone/build/copy may run, and the
 # success message must be unreachable on any failure path (#840).
-set -euo pipefail
+set -eu
+# Bash 3.0 reports a failing command as a success while pipefail is on.
+case "${BASH_VERSION:-}" in
+3.0*) set +o pipefail ;;
+*) set -o pipefail ;;
+esac
 
 # Helper function for regex matching (Bash 3.0+ compatible)
 function regex_match() {
@@ -153,7 +158,7 @@ function install() {
 # Defaults
 DIR="lib"
 VERSION="latest"
-LATEST_BASHUNIT_VERSION="0.53.0"
+LATEST_BASHUNIT_VERSION="0.54.0"
 
 # Checksum verification is on by default. Track whether the user set it
 # explicitly so we can be strict on opt-in and lenient on the default.

@@ -1,15 +1,17 @@
 name: Build Verification
 
 on:
-  pull_request:
-  push:
-    branches:
-      - main
+  workflow_call:
+  workflow_dispatch:
+
+permissions:
+  contents: read
 
 jobs:
   build-verify:
     name: "Build & Verify on ${{ matrix.os }}"
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
     strategy:
       matrix:
         os:
@@ -39,3 +41,12 @@ jobs:
         shell: bash
         run: |
           ./build.sh --verify
+
+      - name: Save verified binary
+        if: runner.os == 'Linux'
+        uses: actions/upload-artifact@v4
+        with:
+          name: bashunit
+          path: bin/bashunit
+          if-no-files-found: error
+          overwrite: true

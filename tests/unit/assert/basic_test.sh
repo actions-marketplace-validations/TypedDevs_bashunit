@@ -156,7 +156,7 @@ function test_successful_assert_empty() {
 
 function test_unsuccessful_assert_empty() {
   assert_same \
-    "$(bashunit::console_results::print_failed_test "Unsuccessful assert empty" "to be empty" "but got " "1")" \
+    "$(bashunit::console_results::print_failed_test "Unsuccessful assert empty" "1" "to be empty")" \
     "$(assert_empty "1")"
 }
 
@@ -168,13 +168,13 @@ function test_assert_same_with_custom_label() {
 
 function test_assert_empty_with_custom_label() {
   assert_same \
-    "$(bashunit::console_results::print_failed_test "my custom label" "to be empty" "but got " "foo")" \
+    "$(bashunit::console_results::print_failed_test "my custom label" "foo" "to be empty")" \
     "$(assert_empty "foo" "my custom label")"
 }
 
 function test_assert_not_empty_with_custom_label() {
   assert_same \
-    "$(bashunit::console_results::print_failed_test "my custom label" "to not be empty" "but got " "")" \
+    "$(bashunit::console_results::print_failed_test "my custom label" "" "to not be empty")" \
     "$(assert_not_empty "" "my custom label")"
 }
 
@@ -202,8 +202,40 @@ function test_assert_true_reports_a_bracket_expression_as_not_found() {
     "$(bashunit::console_results::print_failed_test \
       "Assert true reports a bracket expression as not found" \
       "command or function with zero exit code" "but got " \
-      "unknown command: [ -d /tmp ]")" \
+      "unknown command: [ -d /tmp ] $_BASHUNIT_ASSERT_EVAL_HINT")" \
     "$(assert_true "[ -d /tmp ]")"
+}
+
+function test_assert_true_hints_at_eval_for_a_quoted_compound_command() {
+  assert_assertion_fails_with "prefix the string with 'eval '" assert_true "[ -n x ] && true"
+}
+
+function test_assert_false_hints_at_eval_for_a_quoted_compound_command() {
+  assert_assertion_fails_with "prefix the string with 'eval '" assert_false "[ -z x ] || false"
+}
+
+function test_assert_true_does_not_hint_at_eval_when_the_prefix_is_there() {
+  bashunit::assert::_describe_exit_code 127 "eval definitely_missing_cmd --flag" 1
+  assert_same "unknown command: eval definitely_missing_cmd --flag" "$_BASHUNIT_ASSERT_EXIT_DESC_OUT"
+}
+
+function test_exit_description_hints_at_eval_only_for_one_argument_with_spaces() {
+  bashunit::assert::_describe_exit_code 127 "[ -d /tmp ]" 1
+  assert_same "unknown command: [ -d /tmp ] (pass the command and its arguments unquoted, \
+or prefix the string with 'eval ')" "$_BASHUNIT_ASSERT_EXIT_DESC_OUT"
+
+  bashunit::assert::_describe_exit_code 127 "missing_cmd" 1
+  assert_same "unknown command: missing_cmd" "$_BASHUNIT_ASSERT_EXIT_DESC_OUT"
+
+  bashunit::assert::_describe_exit_code 127 "missing_cmd --flag" 2
+  assert_same "unknown command: missing_cmd --flag" "$_BASHUNIT_ASSERT_EXIT_DESC_OUT"
+
+  bashunit::assert::_describe_exit_code 1 "[ -d /tmp ]" 1
+  assert_same "exit code: 1" "$_BASHUNIT_ASSERT_EXIT_DESC_OUT"
+}
+
+function test_assert_true_eval_prefix_runs_a_compound_command() {
+  assert_empty "$(assert_true "eval [ -d /tmp ] && [ -n x ]")"
 }
 
 # assert_false only failed when the exit code was 0, so a command that does not
@@ -308,4 +340,18 @@ function test_assert_equals_distinguishes_an_escape_sequence_from_the_character(
       "Assert equals distinguishes an escape sequence from the character" \
       'a\tb' "but got " "ab")" \
     "$(assert_equals 'a\tb' "$with_real_tab")"
+}
+
+function test_assert_matches_an_empty_value_against_an_empty_pattern() {
+  assert_empty "$(assert_matches '^$' "" 2>&1)"
+  assert_empty "$(assert_matches '.*' "" 2>&1)"
+}
+
+function test_assert_not_matches_fails_when_an_empty_value_matches() {
+  assert_assertion_fails assert_not_matches '^$' ""
+}
+
+function test_assert_matches_still_fails_for_an_empty_value_that_does_not_match() {
+  assert_assertion_fails assert_matches 'x' ""
+  assert_empty "$(assert_not_matches 'x' "" 2>&1)"
 }

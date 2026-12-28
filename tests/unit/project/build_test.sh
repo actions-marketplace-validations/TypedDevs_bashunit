@@ -58,10 +58,10 @@ function test_build_dependencies_include_benchmark() {
 
 function test_build_script_is_sourceable_without_running_a_build() {
   local output
-  output=$(cd "$ROOT_DIR" && bash -c 'source ./build.sh && declare -F build::verify' 2>&1)
+  # Not `declare -F`: Bash 3.0 rejects a name with "::" there.
+  output=$(cd "$ROOT_DIR" && bash -c 'source ./build.sh && type -t build::verify' 2>&1)
 
-  assert_not_contains "Generating" "$output"
-  assert_contains "build::verify" "$output"
+  assert_same function "$output"
 }
 
 function test_build_verify_exits_nonzero_when_suite_fails() {
@@ -123,12 +123,15 @@ cat <<'DOC'
 # Markdown heading
   # indented example comment
 DOC
-printf '%s\n' "$value" # inline source comment
+if [ -n "$value" ]; then
+  printf '%s\n' "$value" # inline source comment
+fi
 EOF
 
   (cd "$ROOT_DIR" && bash -c 'source ./build.sh && build::strip_comments "$1"' _ "$file")
 
   assert_same "#!/usr/bin/env bash" "$(head -n 1 "$file")"
+  assert_file_contains "$file" $'\n\tprintf'
   assert_file_contains "$file" "# src/example.sh"
   assert_file_not_contains "$file" "ordinary source comment"
   assert_file_not_contains "$file" "inline source comment"
@@ -138,6 +141,48 @@ EOF
   local exit_code=0
   bash -n "$file" || exit_code=$?
   assert_equals 0 "$exit_code"
+}
+
+# shfmt sees them as text, because the programs are strings.
+function test_build_strip_comments_removes_those_of_awk_programs() {
+  if ! build_optimizer_is_available; then
+    bashunit::skip "shfmt and jq are required for standalone optimization"
+    return
+  fi
+
+  local file
+  file=$(bashunit::temp_file)
+  cat >"$file" <<'EOF'
+#!/usr/bin/env bash
+_EXAMPLE_AWK_RULES='
+# comment of a function
+function twice(n) {
+  # indented comment
+  return n * 2 " \
+# text"
+}
+'
+_EXAMPLE_AWK_NAME=
+_EXAMPLE_TEMPLATE='
+# heading
+text
+'
+awk "$_EXAMPLE_AWK_RULES"'{ print twice($0) }' <<<21
+printf '%s' "$_EXAMPLE_TEMPLATE"
+EOF
+
+  (cd "$ROOT_DIR" && bash -c 'source ./build.sh && build::strip_comments "$1"' _ "$file")
+
+  assert_same "_EXAMPLE_AWK_RULES='
+function twice(n) {
+  return n * 2 \" \\
+# text\"
+}
+'" "$(sed -n "2,/^'/p" "$file")"
+  assert_same '42 # text
+
+# heading
+text' "$(bash "$file")"
 }
 
 # build::process_file emits a file's body and *then* recurses into its `source`
@@ -316,6 +361,33 @@ function test_build_process_file_embeds_same_basename_from_two_module_dirs() {
 # The distributable is one flat script: every `source` line is stripped, so a
 # surviving one would try to read a src/ tree the installed binary does not ship
 # with (regressions: bench #0.31.0, watch #735).
+# The entrypoint sets its options and reads these flags before it loads a module.
+# The build has to keep that order, or the released binary ignores them.
+function test_built_binary_reads_the_early_flags_before_loading_modules() {
+  local dir output
+  dir="$(bashunit::temp_dir)"
+  echo 'echo ENV_LOADED' >"$dir/.env"
+  printf 'function %s() { assert_same 1 1; }\n' test_early_flags >"$dir/a_test.sh"
+
+  output=$(cd "$dir" && "$SHARED_BUILD_DIR/bashunit" --skip-env-file --no-color a_test.sh 2>&1)
+
+  assert_contains "1 passed" "$output"
+  assert_not_contains "ENV_LOADED" "$output"
+  assert_not_contains $'\x1b' "$output"
+}
+
+function test_built_binary_stops_on_a_broken_env_file() {
+  local dir output status=0
+  dir="$(bashunit::temp_dir)"
+  echo 'BROKEN=$NOT_DEFINED_ANYWHERE' >"$dir/.env"
+  printf 'function %s() { assert_same 1 1; }\n' test_never_reached >"$dir/a_test.sh"
+
+  output=$(cd "$dir" && "$SHARED_BUILD_DIR/bashunit" a_test.sh 2>&1) || status=$?
+
+  assert_not_equals 0 "$status"
+  assert_contains "NOT_DEFINED_ANYWHERE" "$output"
+}
+
 function test_built_binary_contains_no_source_lines() {
   local build_dir=$SHARED_BUILD_DIR
 
@@ -323,8 +395,9 @@ function test_built_binary_contains_no_source_lines() {
   assert_equals "0" "$(grep -c '^source ' "$build_dir/bashunit")"
 }
 
-# Signal-safe capture builds to 661767 bytes; keep the 32 KiB growth steps.
-function test_built_binary_stays_below_672_kib() {
+# The branch before assertions in a subshell counted (#1578) built to 781831 bytes,
+# 4601 under the 768 KiB step; keep the 32 KiB growth steps.
+function test_built_binary_stays_below_800_kib() {
   if ! build_optimizer_is_available; then
     bashunit::skip "shfmt and jq are required for standalone optimization"
     return
@@ -337,7 +410,7 @@ function test_built_binary_stays_below_672_kib() {
 
   local bytes
   bytes=$(wc -c <"$build_dir/bashunit" | tr -d ' ')
-  assert_less_or_equal_than 688128 "$bytes"
+  assert_less_or_equal_than 819200 "$bytes"
 }
 
 function test_build_assert_valid_syntax_rejects_broken_file() {

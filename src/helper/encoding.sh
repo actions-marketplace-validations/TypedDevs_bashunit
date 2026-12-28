@@ -12,11 +12,11 @@ function bashunit::helper::encode_base64() {
   fi
 
   if [ "$_BASHUNIT_BASE64_WRAP_FLAG" = true ]; then
-    printf '%s' "$value" | base64 -w 0
-  elif command -v base64 >/dev/null; then
-    printf '%s' "$value" | base64 | tr -d '\n'
+    printf '%s' "$value" | "$_BASHUNIT_BASE64" -w 0
+  elif [ -n "$_BASHUNIT_BASE64" ]; then
+    printf '%s' "$value" | "$_BASHUNIT_BASE64" | bashunit::dependencies::run tr -d '\n'
   else
-    printf '%s' "$value" | openssl enc -base64 -A
+    printf '%s' "$value" | bashunit::dependencies::run openssl enc -base64 -A
   fi
 }
 
@@ -24,22 +24,22 @@ function bashunit::helper::encode_base64() {
 function bashunit::helper::decode_base64() {
   local value="$1"
 
-  # Empty input decodes to empty; short-circuit to skip the base64 fork (#762).
+  # Empty input decodes to empty; short-circuit to skip the base64 fork.
   if [ -z "$value" ] || [ "$value" = "$_BASHUNIT_BASE64_EMPTY_SENTINEL" ]; then
     printf ''
     return
   fi
 
-  if command -v base64 >/dev/null; then
-    printf '%s' "$value" | base64 -d
+  if [ -n "$_BASHUNIT_BASE64" ]; then
+    printf '%s' "$value" | "$_BASHUNIT_BASE64" -d
   else
-    printf '%s' "$value" | openssl enc -d -base64
+    printf '%s' "$value" | bashunit::dependencies::run openssl enc -d -base64
   fi
 }
 
 
 # Writes a sanitized, process-unique id into _BASHUNIT_HELPER_ID_OUT.
-# Return-slot form so the per-test caller avoids a $(...) capture fork (#764).
+# Return-slot form so the per-test caller avoids a $(...) capture fork.
 # Arguments: $1 basename
 _BASHUNIT_HELPER_ID_OUT=""
 function bashunit::helper::generate_id() {

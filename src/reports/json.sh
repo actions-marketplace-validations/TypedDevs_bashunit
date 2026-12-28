@@ -3,18 +3,50 @@
 # Machine-readable JSON report writer.
 
 _BASHUNIT_REPORTS_JSON_ESCAPE_OUT=""
+
+# Arguments: $1 - text, $2 - true to keep control characters, as \u001b
 function bashunit::reports::__json_escape_to_slot() {
   local text="$1"
   case "$text" in
-  *[[:cntrl:]]*) text=$(bashunit::reports::__strip_ansi "$text" | tr -d '\000-\010\013\014\016-\037') ;;
+  *[[:cntrl:]]*)
+    [ "${2:-false}" = true ] ||
+      text=$(bashunit::reports::__strip_ansi "$text" |
+        bashunit::dependencies::run env LC_ALL=C tr -d '\000-\010\013\014\016-\037')
+    ;;
+  *)
+    if [ "${#text}" -lt 500 ]; then
+      # Backslash first so the escape added below is not doubled.
+      text="${text//\\/\\\\}"
+      _BASHUNIT_REPORTS_JSON_ESCAPE_OUT="${text//\"/\\\"}"
+      return 0
+    fi
+    ;;
   esac
-  # Backslash first so escapes added below are not doubled.
-  text="${text//\\/\\\\}"
-  text="${text//\"/\\\"}"
-  text="${text//$'\t'/\\t}"
-  text="${text//$'\r'/\\r}"
-  text="${text//$'\n'/\\n}"
-  _BASHUNIT_REPORTS_JSON_ESCAPE_OUT="$text"
+  # In a long text, Bash 3 takes minutes to replace what needs it. awk works in pieces, and
+  # without gsub, because awks differ in what a backslash means there. With BINMODE, the one
+  # of Git Bash keeps the \r of a line end.
+  _BASHUNIT_REPORTS_JSON_ESCAPE_OUT=$(printf '%s_\n' "$text" |
+    bashunit::dependencies::run env LC_ALL=C awk -v BINMODE=3 -v controls="${2:-false}" '
+    BEGIN {
+      for (i = 1; i < 32; i++) code[sprintf("%c", i)] = sprintf("\\u%04x", i)
+      code["\177"] = controls == "true" ? "\\u007f" : "\177"
+      code["\t"] = "\\t"
+      code["\r"] = "\\r"
+      code["\""] = "\\\""
+      code["\\"] = "\\\\"
+    }
+    {
+      if (NR > 1) printf "%s", "\\n"
+      for (start = 1; start <= length($0); start += 1000) {
+        rest = substr($0, start, 1000)
+        while (match(rest, /["\\\001-\037\177]/)) {
+          printf "%s%s", substr(rest, 1, RSTART - 1), code[substr(rest, RSTART, 1)]
+          rest = substr(rest, RSTART + 1)
+        }
+        printf "%s", rest
+      }
+    }')
+  _BASHUNIT_REPORTS_JSON_ESCAPE_OUT=${_BASHUNIT_REPORTS_JSON_ESCAPE_OUT%_}
 }
 
 function bashunit::reports::__json_escape() {
@@ -22,12 +54,21 @@ function bashunit::reports::__json_escape() {
   printf '%s' "$_BASHUNIT_REPORTS_JSON_ESCAPE_OUT"
 }
 
+# Writes a value that leave_compared_values has kept into the slot.
+# Arguments: $1 - its file
+function bashunit::reports::__json_compared_to_slot() {
+  local value
+  value=$(<"$1")
+  bashunit::reports::valid_text_to_slot "${value%_}"
+  bashunit::reports::__json_escape_to_slot "$_BASHUNIT_REPORTS_VALID_TEXT_OUT" true
+}
+
 ##
 # Writes the JSON report to the given file.
 # Arguments: $1 - output file
 ##
 function bashunit::reports::generate_report_json() {
-  bashunit::reports::print_report_json >"$1"
+  bashunit::reports::print_report_json "${2:-0}" >"$1"
 }
 
 ##
@@ -56,8 +97,16 @@ function bashunit::reports::print_report_json() {
     esac
   done
 
+  local outcome=passed
+  if [ "$total" -eq 0 ]; then
+    outcome=no_tests_selected
+  elif [ "$failed" -gt 0 ] || [ "${1:-0}" -ne 0 ]; then
+    outcome=tests_failed
+  fi
+
   {
     printf '{\n'
+    printf '  "outcome": "%s",\n' "$outcome"
     printf '  "summary": { "total": %d, "passed": %d, "failed": %d,' \
       "$total" "$passed" "$failed"
     printf ' "skipped": %d, "incomplete": %d, "flaky": %d, "duration_ms": %d },\n' \
@@ -65,7 +114,11 @@ function bashunit::reports::print_report_json() {
     printf '  "tests": [\n'
     local seq=0
     for i in "${!_BASHUNIT_REPORTS_TEST_NAMES[@]}"; do
-      local file name status duration message sep
+      local file name status duration message sep test_function id
+      test_function="${_BASHUNIT_REPORTS_TEST_FUNCTIONS[$i]:-}"
+      bashunit::helper::test_id_to_slot "${_BASHUNIT_REPORTS_TEST_FILES[$i]:-}" "$test_function"
+      bashunit::reports::__json_escape_to_slot "$_BASHUNIT_HELPER_TEST_ID_OUT" true
+      id="$_BASHUNIT_REPORTS_JSON_ESCAPE_OUT"
       bashunit::reports::__json_escape_to_slot "${_BASHUNIT_REPORTS_TEST_FILES[$i]:-}"
       file="$_BASHUNIT_REPORTS_JSON_ESCAPE_OUT"
       bashunit::reports::__json_escape_to_slot "${_BASHUNIT_REPORTS_TEST_NAMES[$i]:-}"
@@ -78,6 +131,24 @@ function bashunit::reports::print_report_json() {
       [ "$seq" -eq "$((total - 1))" ] && sep=""
       printf '    { "file": "%s", "name": "%s", "status": "%s", "duration_ms": %d,' \
         "$file" "$name" "$status" "$duration"
+      if [ -n "$test_function" ]; then
+        printf ' "id": "%s",' "$id"
+      fi
+      local failure_line="${_BASHUNIT_REPORTS_TEST_FAILURE_LINES[$i]:-}"
+      if [ "$status" = failed ] && [ -n "$failure_line" ]; then
+        bashunit::reports::__json_escape_to_slot "${_BASHUNIT_REPORTS_TEST_FILES[$i]:-}" true
+        printf ' "failure_location": { "file": "%s", "line": %d },' \
+          "$_BASHUNIT_REPORTS_JSON_ESCAPE_OUT" "$failure_line"
+      else
+        printf ' "failure_location": null,'
+      fi
+      local compared="${_BASHUNIT_REPORTS_TEST_COMPARED[$i]:-}"
+      if [ -n "$compared" ]; then
+        bashunit::reports::__json_compared_to_slot "$compared.expected"
+        printf ' "expected": "%s",' "$_BASHUNIT_REPORTS_JSON_ESCAPE_OUT"
+        bashunit::reports::__json_compared_to_slot "$compared.actual"
+        printf ' "actual": "%s",' "$_BASHUNIT_REPORTS_JSON_ESCAPE_OUT"
+      fi
       printf ' "retries": %d, "message": "%s" }%s\n' \
         "${_BASHUNIT_REPORTS_TEST_RETRIES[$i]:-0}" "$message" "$sep"
       seq=$((seq + 1))

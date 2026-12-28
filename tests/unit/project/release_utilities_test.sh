@@ -85,17 +85,17 @@ function test_log_verbose_only_outputs_when_enabled() {
 ##########################
 
 function test_backup_init_creates_directory() {
-  local temp_dir
+  local temp_dir result
   temp_dir=$(mktemp -d)
 
-  (
+  result=$(
     cd "$temp_dir" || return
-    release::backup::init
+    release::backup::init 2>&1
     [[ -d "$BACKUP_DIR" ]] && echo "exists"
-  ) >/tmp/backup_test_result 2>&1
+  )
 
-  assert_contains "exists" "$(cat /tmp/backup_test_result)" || true
-  rm -rf "$temp_dir" /tmp/backup_test_result
+  assert_contains "exists" "$result" || true
+  rm -rf "$temp_dir"
   assert_successful_code
 }
 
@@ -381,7 +381,37 @@ function test_build_project_dry_run_does_not_execute() {
   DRY_RUN=false
 
   assert_contains "DRY-RUN" "$result"
-  assert_contains "Would run" "$result"
+  assert_contains "Would run: ./build.sh --verify bin" "$result"
+}
+
+# @data_provider provider_release_build_exit_codes
+function test_build_project_verifies_artifact_and_preserves_exit_code() {
+  local expected_code=$1
+  local temp_dir actual_code
+  temp_dir=$(bashunit::temp_dir)
+  cat >"$temp_dir/build.sh" <<'EOF'
+#!/usr/bin/env bash
+printf '%s\n' "$@" >build-args
+exit "${RELEASE_TEST_BUILD_EXIT_CODE:-0}"
+EOF
+  chmod +x "$temp_dir/build.sh"
+
+  if (
+    cd "$temp_dir" || return 1
+    export RELEASE_TEST_BUILD_EXIT_CODE="$expected_code"
+    release::build_project >/dev/null 2>&1
+  ); then
+    actual_code=0
+  else
+    actual_code=$?
+  fi
+
+  assert_same "$expected_code" "$actual_code"
+  assert_same $'--verify\nbin' "$(cat "$temp_dir/build-args")"
+}
+
+function provider_release_build_exit_codes() {
+  printf '%s\n' 0 1 7
 }
 
 ##########################
@@ -413,6 +443,9 @@ function _create_tags_setup_repo() {
     git config user.name "bashunit test"
     git config commit.gpgsign false
     git config tag.gpgsign false
+    # A commit starts it as well, and then it works beside the test.
+    git config maintenance.auto false
+    git config gc.auto 0
     git commit -q --allow-empty -m "initial"
   )
   echo "$repo"
@@ -477,4 +510,110 @@ function test_create_tags_returns_clean_name_when_major_tag_already_exists() {
 
   cd "$origin" || return 1
   rm -rf "$repo"
+}
+
+##########################
+# update_latest_branch tests
+##########################
+
+# A repository with the release 0.40.0 and two remotes in $1 that have a branch latest.
+# $1 is no bashunit::temp_dir: that has the name of the test, too long for git on Windows.
+function _latest_setup_repo() {
+  local repo
+  repo="$(_create_tags_setup_repo)"
+  (
+    cd "$repo" || exit 1
+    git branch -M main
+    git branch latest
+    git clone -q --bare . "$1/origin.git"
+    git clone -q --bare . "$1/fork.git"
+    git remote add origin "$1/origin.git"
+    git remote add fork "$1/fork.git"
+    git fetch -q --all
+    git commit -q --allow-empty -m "release: 0.40.0"
+    git tag 0.40.0
+  ) >/dev/null 2>&1
+  echo "$repo"
+}
+
+# Behind a fetch, git starts it in the background, and it deletes a worktree that is not
+# complete yet.
+function test_update_latest_branch_starts_no_clean_up_in_front_of_the_worktree() {
+  local dir repo output
+  dir="$(mktemp -d)"
+  repo="$(_latest_setup_repo "$dir")"
+  git -C "$repo" config maintenance.auto true
+
+  output=$(cd "$repo" && GIT_TRACE=1 FORCE_MODE=true release::update_latest_branch 0.40.0 2>&1) || true
+
+  assert_contains "git worktree add" "$output"
+  assert_not_contains "--auto" "${output%%git worktree add*}"
+  rm -rf "$repo" "$dir"
+}
+
+function test_update_latest_branch_when_a_fork_has_this_branch_too() {
+  local dir repo output
+  dir="$(mktemp -d)"
+  repo="$(_latest_setup_repo "$dir")"
+  git -C "$repo" branch -q -D latest
+
+  output=$(cd "$repo" && FORCE_MODE=true release::update_latest_branch 0.40.0 2>&1) || true
+
+  assert_contains "Updated 'latest' branch" "$output"
+  assert_same "$(git -C "$repo" rev-parse 0.40.0)" "$(git -C "$dir/origin.git" rev-parse latest)"
+  assert_same "main" "$(git -C "$repo" rev-parse --abbrev-ref HEAD)"
+  rm -rf "$repo" "$dir"
+}
+
+function test_update_latest_branch_keeps_what_only_the_remote_branch_has() {
+  local dir repo output
+  dir="$(mktemp -d)"
+  repo="$(_latest_setup_repo "$dir")"
+  (
+    git clone -q -b latest "$dir/origin.git" "$dir/other" && cd "$dir/other" || exit 1
+    echo "fixed" >docs.md && git add docs.md
+    git -c user.name=other -c user.email=other@bashunit.dev -c commit.gpgsign=false commit -q -m "docs: fix"
+    git push -q origin latest
+  ) >/dev/null 2>&1
+
+  output=$(cd "$repo" && FORCE_MODE=true release::update_latest_branch 0.40.0 2>&1) || true
+
+  assert_contains "Updated 'latest' branch" "$output"
+  assert_same $'docs: fix\nrelease: 0.40.0' "$(git -C "$dir/origin.git" log --format=%s -2 latest)"
+  rm -rf "$repo" "$dir"
+}
+
+function test_update_latest_branch_leaves_the_branches_and_files_of_the_clone_alone() {
+  local dir repo own output
+  dir="$(mktemp -d)"
+  repo="$(_latest_setup_repo "$dir")"
+  (
+    cd "$repo" || exit 1
+    git checkout -q latest && git commit -q --allow-empty -m "not pushed" && git checkout -q main
+    echo "not committed" >notes.md && git add notes.md
+  )
+  own="$(git -C "$repo" rev-parse latest)"
+
+  output=$(cd "$repo" && FORCE_MODE=true release::update_latest_branch 0.40.0 2>&1) || true
+
+  assert_contains "Updated 'latest' branch" "$output"
+  assert_same "$(git -C "$repo" rev-parse 0.40.0)" "$(git -C "$dir/origin.git" rev-parse latest)"
+  assert_same "$own" "$(git -C "$repo" rev-parse latest)"
+  assert_same "A  notes.md" "$(git -C "$repo" status --porcelain)"
+  assert_same 1 "$(($(git -C "$repo" worktree list | wc -l)))"
+  rm -rf "$repo" "$dir"
+}
+
+function test_update_latest_branch_says_what_is_left_to_do_when_it_fails() {
+  local dir repo output exit_code=0
+  dir="$(mktemp -d)"
+  repo="$(_latest_setup_repo "$dir")"
+
+  output=$(cd "$repo" && FORCE_MODE=true release::update_latest_branch 0.41.0 2>&1) || exit_code=$?
+
+  assert_same 2 "$exit_code"
+  assert_contains "The branch 'latest' is still the old one" "$output"
+  assert_contains "git push origin HEAD:refs/heads/latest" "$output"
+  assert_same "main" "$(git -C "$repo" rev-parse --abbrev-ref HEAD)"
+  rm -rf "$repo" "$dir"
 }

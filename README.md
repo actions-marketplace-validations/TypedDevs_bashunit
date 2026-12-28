@@ -11,6 +11,16 @@
     <a href="https://www.npmjs.com/package/bashunit">
         <img src="https://img.shields.io/npm/v/bashunit.svg" alt="npm version">
     </a>
+    <br>
+    <a href="https://github.com/TypedDevs/bashunit/releases">
+        <img src="https://img.shields.io/github/downloads/TypedDevs/bashunit/total?label=GitHub%20downloads" alt="GitHub release downloads">
+    </a>
+    <a href="https://www.npmjs.com/package/bashunit">
+        <img src="https://img.shields.io/npm/dy/bashunit?label=npm%20downloads" alt="npm downloads per year">
+    </a>
+    <a href="https://formulae.brew.sh/formula/bashunit">
+        <img src="https://img.shields.io/homebrew/installs/dy/bashunit?label=brew%20installs" alt="Homebrew installs per year">
+    </a>
     <a href="https://github.com/TypedDevs/bashunit/blob/main/LICENSE">
         <img src="https://img.shields.io/badge/License-MIT-green.svg" alt="MIT Software License">
     </a>
@@ -81,7 +91,11 @@ The table shows one example from each assertion family. See [all assertions and 
 
 Installation instructions, feature references, and examples are at [bashunit.com](https://bashunit.com).
 
+If your tests use bats, the [migration guide](docs/migrating-from-bats.md) has a script that rewrites them, and a comparison of both.
+
 Shell tab-completion for bash and zsh is available under [`completions/`](completions/). See the [installation docs](https://bashunit.com/installation#shell-completion).
+
+The [VS Code extension](editors/vscode/) runs your tests from the Test Explorer.
 
 The [AI agent guide](https://bashunit.com/ai-agents) covers machine-readable results and API mistakes that let generated tests pass without checking the intended behavior. Plain-text docs are available at [`llms.txt`](https://bashunit.com/llms.txt) and [`llms-full.txt`](https://bashunit.com/llms-full.txt), with an agent skill at [`bashunit-skill.md`](https://bashunit.com/bashunit-skill.md).
 

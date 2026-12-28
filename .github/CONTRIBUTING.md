@@ -237,6 +237,10 @@ cp .env.example .env
 
 Edit `.env` with your settings.
 
+## Adding a Test Flag
+
+Add a `case` branch to the option loop in `src/main/test.sh`, then add one row for the flag to `tools/cli-flags.tsv` and run `tools/generate-cli.sh`. The script rewrites the flag lists in `completions/bashunit.bash` and `completions/_bashunit`; do not edit those lists by hand. `tests/unit/main/completions_test.sh` fails when the table, the parser and the generated files disagree.
+
 ## Testing
 
 ```bash
@@ -249,7 +253,7 @@ make test/watch  # With file watching
 
 ### Cross-Platform Testing
 
-Supported: Linux (Ubuntu, Alpine), macOS, Windows (WSL/Git Bash)
+Supported: Linux, macOS, Windows (WSL/Git Bash). CI runs the tests on Ubuntu, Alpine, Amazon Linux and AlmaLinux.
 
 ```bash
 # Docker testing
@@ -263,23 +267,31 @@ nix-shell --pure --run "make sa && make lint"
 
 ### Testing with Bash 3.0
 
-bashunit supports Bash 3.0+. A dedicated Dockerfile is provided at `local/Dockerfile.bash3` to compile Bash 3.0 from source for compatibility testing. This is the same setup used in CI.
+bashunit supports Bash 3.0+. `tools/bash-3.0.Dockerfile` compiles Bash 3.0 from source, and CI uses the same image. It puts Bash 3.0 first in `PATH`, so the runs that a test starts use it too.
 
 ```bash
 # Build the Bash 3.0 image
-docker build -t bashunit-bash3 -f local/Dockerfile.bash3 .
+docker build -t bashunit-bash3 -f tools/bash-3.0.Dockerfile .
 
 # Run all tests under Bash 3.0
 docker run --rm -v "$(pwd)":/bashunit -w /bashunit bashunit-bash3 \
-  /opt/bash-3.0/bin/bash ./bashunit tests/
+  bash ./bashunit tests/
 
 # Run tests in parallel
 docker run --rm -v "$(pwd)":/bashunit -w /bashunit bashunit-bash3 \
-  /opt/bash-3.0/bin/bash ./bashunit --parallel tests/
+  bash ./bashunit --parallel tests/
 
 # Open an interactive Bash 3.0 shell for debugging
 docker run --rm -it -v "$(pwd)":/bashunit -w /bashunit bashunit-bash3 \
-  /opt/bash-3.0/bin/bash
+  bash
+```
+
+These runs test the source tree. CI also builds the standalone file that users install and starts it with Bash 3.0:
+
+```bash
+./build.sh
+docker run --rm -v "$(pwd)":/bashunit:ro -w /tmp bashunit-bash3 \
+  bash /bashunit/tools/smoke_standalone.sh /bashunit/bin/bashunit /bashunit
 ```
 
 ### Writing Tests

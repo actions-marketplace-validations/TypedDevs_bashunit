@@ -36,6 +36,18 @@ Run test files. This is the default command - you can omit `test` for convenienc
 
 ::: code-group
 ```bash [Examples]
+# Run the test at a line
+bashunit test tests/login_test.sh:12
+
+# Preview a selection
+bashunit test --list --filter login tests/
+
+# Replay failures from the previous run
+bashunit test --rerun-failed
+
+# Print execution results as JSON
+bashunit test --output json tests/
+
 # Run all tests in directory
 bashunit test tests/
 
@@ -53,11 +65,11 @@ bashunit test tests/ --parallel --simple
 ```
 :::
 
-A missing path reports an error naming the path. An existing directory with no tests reports `No tests found`:
+A missing path reports an error naming the path, and a similar one if there is any. An existing directory with no tests reports `No tests found`:
 
 ```
 $ bashunit tsets/
-Error: no such path: 'tsets/'.
+Error: no such path: 'tsets/', did you mean 'tests'?
 
 $ bashunit tests/without_any_test/
  No tests found
@@ -83,69 +95,82 @@ A missing literal path still fails with an error naming the path.
 
 ### Test Options
 
-| Option                         | Description                                      |
-|--------------------------------|--------------------------------------------------|
-| `-a, --assert <fn> <args>`     | Run a standalone assert function (deprecated: use [`bashunit assert`](#assert)) |
-| `-e, --env, --boot <file>`     | Load custom env/bootstrap file (supports args)   |
-| `-f, --filter <name>`          | Only run tests matching name                     |
-| `--exclude-filter <name>`      | Skip tests whose name matches (repeatable)       |
-| `--suite <name>`               | Run a `[suite:<name>]` from `.bashunitrc` (repeatable) |
-| `--sandbox`                    | Fail a test that runs an external command it did not mock |
-| `--sandbox-allow <cmd,...>`    | Commands the sandbox still allows (repeatable)   |
-| `--list-suites`                | Print the suites defined in `.bashunitrc` and exit |
-| `--tag <expr>`                 | Only run tests with matching `@tag`; supports `a&&b` and `!a` |
-| `--exclude-tag <name>`         | Skip tests with matching `@tag` (repeatable)     |
-| `--output <format>`            | Report on stdout: `text` (default), `tap`, `json`, `junit` |
-| `-w, --watch`                  | Watch files and re-run tests on change           |
-| `--log-junit, --report-junit <file>` | Write JUnit XML report                     |
-| `--log-gha <file>`             | Write GitHub Actions workflow-commands log       |
-| `--gha-annotations <mode>`     | Annotations on stdout: `auto` (default), `always` or `never` |
-| `-j, --jobs <N\|auto>`         | Run tests in parallel with max N concurrent jobs (`auto` = CPU cores) |
-| `-p, --parallel`               | Run tests in parallel                            |
-| `--no-parallel`                | Run tests sequentially                           |
-| `-r, --report-html <file>`     | Write HTML report                                |
-| `--report-tap <file>`          | Write TAP version 13 report to a file            |
-| `--report-json <file>`         | Write machine-readable JSON report to a file     |
-| `--report-md <file>`           | Write a Markdown summary (auto-appended to `$GITHUB_STEP_SUMMARY`) |
-| `-R, --run-all`                | Run all assertions (don't stop on first failure) |
-| `-s, --simple`                 | Simple output (dots)                             |
-| `--detailed`                   | Detailed output (default)                        |
-| `-S, --stop-on-failure`        | Stop on first failure                            |
-| `--pass-with-no-tests`         | Exit 0 when the run selects no tests             |
-| `--test-timeout <seconds>`     | Fail a test if it runs longer than N seconds     |
-| `--retry <n>`                  | Re-run a failed test up to N extra times         |
-| `--repeat <n>`                 | Run each selected test N times; it fails if any iteration fails |
-| `--random-order`               | Randomize test execution order                   |
-| `--order-by <mode>`            | Execution order: `defined` (default), `defects` or `random` |
-| `--seed <n>`                   | Seed the shuffle (reproducible); implies `--random-order` |
-| `--shard <i>/<n>`              | Run shard i of n (split suite across runners)    |
-| `--rerun-failed`               | Replay only the tests that failed on the last run |
-| `--changed [<ref>]`            | Run only the test files changed since `<ref>` (default: `origin/HEAD`, then `HEAD`) |
-| `--list`, `--dry-run`          | Print the tests that would run, then exit         |
-| `--list-format <fmt>`          | Rendering for `--list`: `text` (default) or `json` |
-| `--list-tags`                  | Print the tags of the selected files, one per line, then exit |
-| `-u, --snapshot-update`        | Rewrite existing snapshots from the actual value |
-| `--no-snapshot-create`         | Fail on a missing snapshot instead of recording it |
-| `--snapshot-report-unused`     | List snapshot files no test resolved (deletes nothing) |
-| `--snapshot-prune`             | Delete the snapshot files no test resolved (full runs only) |
-| `--show-skipped`               | Show skipped tests summary at end                |
-| `--show-incomplete`            | Show incomplete tests summary at end             |
-| `-vvv, --verbose`              | Show execution details                           |
-| `--debug [file]`               | Enable shell debug mode                          |
-| `--no-output`                  | Suppress all output                              |
-| `--failures-only`              | Only show failures                               |
-| `--fail-on-risky`              | Treat risky tests (no assertions) as failures    |
-| `--fail-on-flaky`              | Treat flaky tests (passed only after a retry) as failures |
-| `--profile`                    | Report the slowest tests after a run             |
-| `--no-progress`                | Suppress real-time progress, show only summary   |
-| `--show-output`                | Show test output on failure (default)            |
-| `--no-output-on-failure`       | Hide test output on failure                      |
-| `--strict`                     | Enable strict shell mode                         |
-| `--skip-env-file`              | Skip `.env` loading, use shell environment only  |
-| `-l, --login`                  | Run tests in login shell context                 |
-| `--no-color`                   | Disable colored output                           |
-| `-h, --help`                   | Show the test help                               |
-| `--coverage*`                  | Nine coverage flags, see [Coverage](#coverage)   |
+<!-- BEGIN GENERATED test flags -->
+| Option | Description |
+|--------|-------------|
+| `--id <path::function>` | Run one exact function and all its provider rows |
+| `-f, --filter <name>` | Only run matching test functions |
+| `--exclude-filter <name>` | Skip matching functions (repeatable) |
+| `--suite <name>` | Use `[suite:<name>]` from `.bashunitrc` (repeatable) |
+| `--list-suites` | Print the suites in .bashunitrc and exit |
+| `--tag <expr>` | Match `@tag` expressions (repeatable, OR logic). Supports `a&&b` (AND) and `!a` (NOT) |
+| `--exclude-tag <name>` | Skip matching `@tag` values (repeatable). Exclusions win over inclusions. |
+| `--rerun-failed` | Replay failures saved in `.bashunit/last-failed` |
+| `--changed [<ref>]` | Select test files changed since `<ref>` (default: `origin/HEAD`, then `HEAD`) |
+| `--list, --dry-run` | Print selected tests without running them |
+| `--list-format <fmt>` | List as `text` (default) or `json`. Also accepts `--list --output json` |
+| `--list-tags` | Print selected tags, one per line, then exit |
+| `--shard <i>/<n>` | Run shard i of n (split the suite across runners) |
+| `-p, --parallel` | Run tests in parallel (unlimited concurrency) |
+| `-j, --jobs <N\|auto>` | Run up to N parallel jobs (auto = CPU cores) |
+| `--no-parallel` | Run tests sequentially |
+| `-R, --run-all` | Run all assertions after a failure |
+| `-S, --stop-on-failure` | Stop on the first failure |
+| `--pass-with-no-tests` | Exit 0 when the run selects no tests |
+| `--test-timeout <seconds>` | Fail tests taking longer than N seconds (0 = off) |
+| `--retry <n>` | Retry failed tests up to N times (0 = off) |
+| `--repeat <n>` | Run each test N times, failing if any run fails |
+| `--order-by <mode>` | Order by `defined` (default), `defects` or `random`. Defects puts the previous run's failures first. |
+| `--random-order` | Randomize test execution order |
+| `--seed <n>` | Seed the shuffle (reproducible); implies `--random-order` |
+| `--strict` | Enable strict shell mode (`set -euo pipefail`) |
+| `--sandbox` | Fail unmocked external commands |
+| `--sandbox-allow <cmd,...>` | Allow commands in the sandbox (repeatable) |
+| `--fail-on-risky` | Fail tests that have no assertions |
+| `--fail-on-flaky` | Fail tests that pass only after a retry |
+| `-w, --watch` | Watch for changes and re-run tests |
+| `--output <format>` | Stdout format: `text` (default), `tap`, `json` or `junit` |
+| `-s, --simple` | Show dots |
+| `--detailed` | Show detailed output (default) |
+| `--failures-only` | Only show failures |
+| `--show-skipped` | Show the skipped tests summary |
+| `--show-incomplete` | Show the incomplete tests summary |
+| `--show-output` | Show test output on failure (default: enabled) |
+| `--no-output-on-failure` | Hide test output on failure |
+| `--no-progress` | Hide real-time progress, show final results |
+| `--no-output` | Suppress all output |
+| `--no-color` | Disable colors (honors `NO_COLOR`) |
+| `-vvv, --verbose` | Show execution details |
+| `--debug [file]` | Enable shell debug mode |
+| `--profile` | Show the slowest tests. Count: `BASHUNIT_PROFILE_COUNT` (default: 10) |
+| `--log-junit, --report-junit <file>` | Write a JUnit XML report |
+| `--log-gha <file>` | Write GitHub Actions annotations to a file |
+| `--gha-annotations <mode>` | Annotate stdout: `auto` (default), `always` or `never`. Auto enables annotations in GitHub Actions. |
+| `-r, --report-html <file>` | Write an HTML report |
+| `--report-tap <file>` | Write a TAP version 13 report |
+| `--report-json <file>` | Write a JSON report |
+| `--report-md <file>` | Write a Markdown summary (auto-appended to `$GITHUB_STEP_SUMMARY`) |
+| `-u, --snapshot-update` | Rewrite snapshots (combine with `--filter`) |
+| `--no-snapshot-create` | Fail on missing snapshots (for CI) |
+| `--snapshot-report-unused` | List unused snapshots (requires a full run) |
+| `--snapshot-prune` | Delete unused snapshots (requires a full run) |
+| `--coverage` | Enable code coverage tracking, see [Coverage](#coverage) |
+| `--coverage-paths <paths>` | Source paths to track (default: auto-discover) |
+| `--coverage-exclude <pats>` | Patterns to exclude (comma-separated) |
+| `--coverage-report [file]` | Write LCOV (default: `coverage/lcov.info`) |
+| `--coverage-report-html [dir]` | Write HTML (default: `coverage/html`) |
+| `--coverage-report-cobertura [file]` | Write Cobertura XML for GitLab/Azure/Jenkins (default: `coverage/cobertura.xml`) |
+| `--coverage-min <pct>` | Fail if coverage is below this percentage |
+| `--coverage-diff <ref>` | Report coverage of lines changed since ref |
+| `--no-coverage-report` | Disable file output, report to the console |
+| `-e, --env, --boot <file>` | Load an env/bootstrap file (supports arguments) |
+| `--skip-env-file` | Ignore the settings in `.env` and `.bashunitrc` |
+| `-l, --login` | Run tests in a login shell |
+| `-h, --help` | Show this help message |
+| `-a, --assert <fn> <args>` | Run a standalone assert function (deprecated: use [`bashunit assert`](#assert)) |
+<!-- END GENERATED test flags -->
+
+A long option takes its value as the next argument or behind `=`: `--filter login` and `--filter=login` are the same. For `--changed` and `--debug`, whose value is optional, `=` is safer: `--changed main` runs the folder `main` if there is one, `--changed=main` always means the git ref.
 
 `--stop-on-failure` still writes requested reports and `.bashunit/last-failed` for the tests that ran.
 
@@ -359,6 +384,9 @@ explicit path argument **replaces** the suite's `paths`, keeping its options:
 bashunit --suite unit tests/unit/assert/basic_test.sh
 ```
 
+Option values such as `probe` in `--filter probe` or `HEAD` in
+`--changed HEAD` leave the suite's paths in place.
+
 An unknown name exits non-zero and lists the defined suites; a suite section
 that is not `key = value` exits non-zero quoting the offending line.
 
@@ -376,8 +404,8 @@ human-readable console rendering. Supported values:
 
 For every format but `text` the header, progress, summary, coverage table and
 slowest-tests table are suppressed, so stdout holds nothing but the report and
-can be piped straight into a parser. Diagnostics keep going to stderr, and the
-exit code is the one the run would produce anyway.
+can be piped straight into a parser. Diagnostics, and what a file prints while
+it loads, go to stderr. The exit code is the one the run would produce anyway.
 
 `--output` and the file reporters (`--report-json`, `--report-junit`) are
 independent: asking for both in the same run prints the document **and** writes
@@ -396,9 +424,13 @@ bashunit tests/ --output json --report-json report.json | jq '.summary'
 :::
 
 For `tap`, the `TAP version 13` header comes first, each test file is announced via a
-`# <path>` diagnostic line, each test emits an `ok <n> - <name>` or
-`not ok <n> - <name>` line (failures include a YAML `--- ... ...` block with
-expected/actual), and the `1..N` plan line closes the report.
+`# <path>` diagnostic line, each test emits one `ok <n> - <name>` or
+`not ok <n> - <name>` line when it ends, and the `1..N` plan line closes the report. A
+failed test adds a YAML block with the `message` and, if it printed something, the
+`output`. In a [parallel](#parallel) run, the tests end in any order, so the report comes
+at the end of the run. It is the same that `--report-tap` writes. With
+[`prove`](https://perldoc.perl.org/prove), it looks like this:
+`prove -e 'bashunit --output tap' tests/*_test.sh`.
 
 ::: code-group
 ```bash [Example]
@@ -410,8 +442,10 @@ TAP version 13
 ok 1 - Should validate input
 not ok 2 - Should handle errors
   ---
-  Expected 'foo'
-  but got  'bar'
+  message: |
+    Expected 'foo'
+    but got  'bar'
+    at tests/example_test.sh:9
   ...
 
 1..2
@@ -474,6 +508,16 @@ BASHUNIT_BOOTSTRAP_ARGS="staging verbose" bashunit test tests/
 
 See [Configuration: Bootstrap](/configuration#bootstrap) for more details.
 
+### Exact test ID
+
+Copy the rerun command from a failure summary, or pass a test's JSON `id` as one argument to `--id`. Run it from the same directory as the original command.
+
+```bash
+bashunit test --id 'tests/login_test.sh::test_login'
+```
+
+This runs only `test_login` in that file, including all its data-provider rows. Add `--list` to preview the selection. A missing function follows the usual empty-selection policy. The ID supplies the test file path. In the function part of an ID, `%25` represents `%` and `%3A` represents `:`, so namespaced functions can be replayed even when a filename contains `::`.
+
 ### Inline Filter Syntax
 
 You can also specify a filter directly in the file path using `::` or `:line` syntax:
@@ -482,7 +526,7 @@ You can also specify a filter directly in the file path using `::` or `:line` sy
 > `bashunit test path::function_name`
 
 ::: code-group
-```bash [Exact match]
+```bash [Function name filter]
 bashunit test tests/unit/example_test.sh::test_user_login
 ```
 ```bash [Partial match]
@@ -506,6 +550,16 @@ bashunit test tests/unit/example_test.sh:42
 The line number syntax finds the test function that contains the specified line. If the line is before any test function, an error is shown.
 :::
 
+**Run several tests at once:**
+
+::: code-group
+```bash [Example]
+bashunit test tests/login_test.sh::test_user_login tests/cart_test.sh:42 tests/unit
+```
+:::
+
+Each path selects from its own files. A file that several paths name runs once, with all the tests that they select. The run fails when a name matches no test, so a typo cannot hide behind the other tests. With [`--filter`](#filter), a test has to match both.
+
 ### Parallel
 
 > `bashunit test -p|--parallel`
@@ -516,9 +570,9 @@ Run tests in parallel or sequentially. Sequential is the default.
 In parallel mode, both test files and individual test functions run concurrently
 for maximum performance.
 
-::: warning
-Parallel mode is supported on **macOS**, **Ubuntu**, **Alpine**, and **Windows**.
-On other systems the option is automatically disabled due to inconsistent results.
+::: info
+Parallel mode works on **Linux**, **macOS** and **Windows**. On other systems, such as
+FreeBSD, bashunit is not tested, so it prints a warning and runs the tests one after another.
 :::
 
 ::: tip Opt-out of test-level parallelism
@@ -607,7 +661,9 @@ bashunit test tests/ --report-json report.json
 ```
 :::
 
-The JUnit XML groups results into one `<testsuite>` per test file, each with its own counts, time and timestamp. Every `<testcase>` carries `classname` (the file path in dotted form, e.g. `tests.unit.assert.core_test`), `name`, `file` and `time`; a failure's `message` attribute holds the first informative line of the real assertion message with the full text in the element body, and the test's captured output travels in `<system-out>`. That is the shape Jenkins, GitLab, Azure and `dorny/test-reporter` group and de-duplicate by.
+The JUnit XML groups results into one `<testsuite>` per test file, each with its own counts, time and timestamp. Every `<testcase>` carries `classname` (the file path in dotted form, e.g. `tests.unit.assert.core_test`), `name` (with the values of its [data provider](/data-providers) row, if any), `file` and `time`; a failure's `message` attribute holds the first informative line of the real assertion message with the full text in the element body, and the test's captured output travels in `<system-out>`. The `message` of a `<skipped>` element is the reason of `bashunit::skip` or `bashunit::todo`. That is the shape Jenkins, GitLab, Azure and `dorny/test-reporter` group and de-duplicate by.
+
+A report path that names an existing `.sh` or `.bash` file stops the run before any test. It almost always means the value was left out, as in `--report-json tests/a_test.sh`, and writing the report would overwrite the test.
 
 ### Markdown summary
 
@@ -636,7 +692,7 @@ developer actually looks at first:
 ✗ Failed: Sums two numbers
     Expected '4'
     but got  '5'
-    at tests/math_test.sh:42
+    at tests/math_test.sh:44
 ```
 ```
 
@@ -665,7 +721,7 @@ Inside GitHub Actions, bashunit annotates failing tests on the pull request by
 itself. No flag, no configuration:
 
 ```
-::error file=tests/math_test.sh,line=42,title=Sums two numbers::✗ Failed: Sums two numbers%0A    Expected '4'%0A    but got  '5'%0A    at tests/math_test.sh:42
+::error file=tests/math_test.sh,line=42,title=Sums two numbers::✗ Failed: Sums two numbers%0A    Expected '4'%0A    but got  '5'%0A    at tests/math_test.sh:44
 ```
 
 GitHub parses workflow commands from the **job log**, so the annotations go to
@@ -698,15 +754,24 @@ The `--report-json` flag writes machine-readable results for scripts, dashboards
 
 ```json
 {
-  "summary": { "total": 3, "passed": 2, "failed": 1, "skipped": 0, "incomplete": 0, "flaky": 0, "duration_ms": 42 },
+  "outcome": "tests_failed",
+  "summary": { "total": 2, "passed": 1, "failed": 1, "skipped": 0, "incomplete": 0, "flaky": 0, "duration_ms": 8 },
   "tests": [
-    { "file": "tests/math_test.sh", "name": "it adds", "status": "passed", "duration_ms": 5, "retries": 0, "message": "" },
-    { "file": "tests/math_test.sh", "name": "it divides", "status": "failed", "duration_ms": 3, "retries": 0, "message": "Expected 2 but got 3" }
+    { "id": "tests/math_test.sh::test_it_adds", "file": "tests/math_test.sh", "name": "It adds", "status": "passed", "duration_ms": 5, "failure_location": null, "retries": 0, "message": "" },
+    { "id": "tests/math_test.sh::test_it_divides", "file": "tests/math_test.sh", "name": "It divides", "status": "failed", "duration_ms": 3, "failure_location": { "file": "tests/math_test.sh", "line": 12 }, "expected": "2", "actual": "3", "retries": 0, "message": "✗ Failed: It divides\n    Expected '2'\n    but got  '3'\n    at tests/math_test.sh:12" }
   ]
 }
 ```
 
-`status` is one of `passed`, `failed`, `skipped`, `incomplete`, `flaky` (`snapshot` and `risky` are also emitted per test and counted as passed in the summary). Per-test rows are complete in both modes; under `--parallel` the row order follows completion order rather than definition order.
+On a completed run, `outcome` is `passed`, `tests_failed`, or `no_tests_selected`. A failed coverage threshold also produces `tests_failed`, even when every test passed. An empty selection exits 1 by default and exits 0 with `--pass-with-no-tests`. The stdout and file reports use the same fields.
+
+A failed row’s `failure_location` gives the test file and the line of the first failed assertion or of the shell error. For a helper, the line points to the call in the test body. The value is `null` when the line is unknown or in another file. The `message` of a shell error ends with its file and line, for example `kubectl: command not found (src/deploy.sh:14)`. When assertions of the test failed as well, they follow below it. For a skipped or incomplete test, it is the reason of `bashunit::skip` or `bashunit::todo`.
+
+When the first failed assertion of a test compared two values, `expected` and `actual` hold them as they are, also with several lines. They belong to the line of `failure_location`, so they are missing when it is about another failure, such as one of `assert_contains` or a shell error.
+
+If execution arguments are invalid, `--output json` writes an `invalid_arguments` outcome and a `diagnostic` string to stdout. The command also prints the diagnostic to stderr and exits 1.
+
+`status` is one of `passed`, `failed`, `skipped`, `incomplete`, `flaky` (`snapshot` and `risky` are also emitted per test and counted as passed in the summary). The rows have the order of the files and their tests, also with `--parallel`.
 
 ### Show Output on Failure
 
@@ -717,8 +782,8 @@ Control whether test output (stdout/stderr) is displayed when tests fail with ru
 
 By default (`--show-output`), when a test fails due to a runtime error (command not found,
 unbound variable, permission denied, etc.) or a failed assertion after the test printed
-diagnostics, bashunit displays the captured output in an "Output:" section to help debug
-the failure.
+diagnostics, bashunit displays what else the test printed in an "Output:" section to help
+debug the failure.
 
 Use `--no-output-on-failure` to suppress this output.
 
@@ -728,11 +793,11 @@ bashunit test tests/ --no-output-on-failure
 ```
 ```[Output with --show-output (default)]
 ✗ Error: My test function
-    command not found
+    my_command: command not found
+    at tests/example_test.sh:5
     Output:
       Debug: Setting up test
       Running command: my_command
-      /path/to/test.sh: line 5: my_command: command not found
 ```
 :::
 
@@ -781,13 +846,20 @@ The timeout is **disabled by default** (`0`). It applies per test (set up and
 tear down included) and is expressed in whole seconds. It needs no external
 `timeout` command and works on Bash 3.0+ (including the default macOS Bash).
 
+The report shows the last command that the test started, its line, and what the test
+printed until then. When several lines of the function have the same command, it shows the
+line where the test starts. Inside `( ... )`, Bash only knows the command before it.
+
 ::: code-group
 ```bash [Example]
 bashunit test tests/ --test-timeout 5
 ```
 ```[Output]
-✗ Error: Test hangs forever
-    Test timed out after 5s
+✗ Error: Waits for the server
+    Test timed out after 5s, last command: './wait_for_port.sh 8080'
+    at tests/server_test.sh:12
+    Output:
+      starting the server
 
 Tests:      1 passed, 1 failed, 2 total
 ```
@@ -941,6 +1013,8 @@ executes a *subset of the tests* in those files would still be misleading, so
 the flag is refused alongside `--filter`, `--tag`, `--exclude-tag`, `--shard`,
 `--rerun-failed` and `--changed`.
 
+When no test files are selected, the run skips the unused snapshot report.
+
 ### Snapshot prune
 
 > `bashunit test --snapshot-prune`
@@ -949,6 +1023,8 @@ Deletes exactly what the report above lists, printing every path it removes.
 It refuses the same partial runs, and additionally deletes nothing when the run
 has failures: a test that stopped at an earlier assertion never resolved its
 snapshot either, so "unused" there can mean "not run".
+
+When no test files are selected, pruning skips all snapshots and prints why.
 
 See [snapshots](/snapshots#deleting-them).
 
@@ -963,7 +1039,7 @@ commit.
 ```
 ✗ Failed: Renders the header
     Expected './tests/snapshots/header_test_sh.test_renders_the_header.snapshot'
-    does not exist; record it with a run without '--no-snapshot-create'
+    to exist; record it with a run without '--no-snapshot-create'
 ```
 
 This is the CI setting. By default a first run records the snapshot and passes,
@@ -1015,15 +1091,20 @@ so a filter matching nothing is an empty answer rather than the "No tests found"
 error a real run reports.
 
 Test files are still *sourced* (that is how their functions are discovered), but
-no test body and no lifecycle hook runs, and no report file is written.
+no test body and no lifecycle hook runs, and no report file is written. What a
+file prints to stdout while it is sourced goes to stderr.
 
-A test using a `@data_provider` is listed **once**, by function: the id is the
-thing you can pass back to `--filter`, while the number of executions it expands
-to is a property of the run.
+A file that cannot be loaded, for example because of a syntax error, is reported
+on stderr and the command exits with **1**. The list still holds the tests of the
+other files.
+
+A test using a `@data_provider` is listed **once**, by function. Pass its ID to `--id` to run all its rows.
 
 #### JSON output
 
-> `bashunit test --list --list-format json`
+> `bashunit test --list --output json`
+
+Use `--output json` with `--list` or `--dry-run` to print the discovery document. The existing `--list-format json` spelling produces the same result. When both options are given, their formats must agree.
 
 ```bash
 ./bashunit --list --list-format json tests/ | jq '.tests[] | select(.tags[]? == "slow")'
@@ -1033,7 +1114,8 @@ to is a property of the run.
 {
   "count": 2,
   "tests": [
-    { "file": "tests/unit/example_test.sh", "function": "test_slow_path",
+    { "id": "tests/unit/example_test.sh::test_slow_path",
+      "file": "tests/unit/example_test.sh", "function": "test_slow_path",
       "name": "Slow path", "line": 12, "tags": ["slow"] }
   ]
 }
@@ -1088,6 +1170,9 @@ file is filtered to the recorded functions; if
 the cache is missing or empty, bashunit prints a short notice and runs the full
 suite.
 
+With paths, only the failures in these paths are replayed. When none of the paths
+has a recorded failure, bashunit says so and runs all their tests.
+
 Add `.bashunit/` to your `.gitignore`:
 
 ```bash [.gitignore]
@@ -1104,8 +1189,9 @@ Notes:
 
 ::: code-group
 ```bash [Rerun only what just failed]
-bashunit test tests/            # some tests fail
-bashunit test --rerun-failed    # replay just those
+bashunit test tests/                       # some tests fail
+bashunit test --rerun-failed               # replay just those
+bashunit test --rerun-failed tests/unit    # replay those in tests/unit
 ```
 ```bash [Env variable]
 BASHUNIT_RERUN_FAILED=true bashunit test tests/
@@ -1129,7 +1215,10 @@ A failure names the iteration it happened on:
 
 ```
 ✗ Failed: My test
-  (failed on iteration 7 of 50)
+    Expected 'ready'
+    but got  'pending'
+    at tests/my_test.sh:12
+    (failed on iteration 7 of 50)
 ```
 
 Iterating stops at the first failing iteration: the test is already going to be
@@ -1173,17 +1262,17 @@ The flaky count is a facet of `passed`, not a seventh outcome, which is why it
 is not added to the total. Without it a retried failure is indistinguishable
 from a clean run, and flakiness never gets triaged.
 
-Every report carries the status, along with the **first attempt's** failure
-message (the diagnostic value, otherwise discarded when the retry overwrites
-it) and the retry count:
+Every report counts it. Some also say why the **first attempt** failed, which the
+retry would otherwise discard:
 
 | Format | Output |
 |--------|--------|
-| JUnit | `<flakyFailure>` inside the `<testcase>`, rendered natively by Jenkins and GitLab. Not counted in `failures` |
+| JUnit | `<flakyFailure>` with the reason inside the `<testcase>`, rendered natively by Jenkins and GitLab. Not counted in `failures` |
 | TAP | `ok N - name # TODO flaky (retried 1/2)` |
-| JSON | `"status": "flaky"`, `"retries": N`, plus a `flaky` key in the summary |
+| JSON | `"status": "flaky"`, `"retries": N` and the reason as `message`, plus a `flaky` key in the summary |
 | HTML | its own row styling |
-| GitHub Actions | a `::warning` annotation |
+| Markdown | a row in the table of results |
+| GitHub Actions | a `::warning` annotation with the reason |
 
 Add `--fail-on-flaky` to turn a flaky run red, mirroring
 [`--fail-on-risky`](#test-options):
@@ -1335,6 +1424,10 @@ By default, tests run in permissive mode which allows:
 
 With `--strict`, your tests run with bash strict mode enabled, catching
 potential issues like uninitialized variables and unchecked command failures.
+The error names the command that failed and its line.
+
+To stop at a failing command only, and only in one file, see
+[Stop a test at a failing command](/test-files#stop-a-test-at-a-failing-command).
 
 ::: code-group
 ```bash [Example]
@@ -1346,7 +1439,7 @@ bashunit test tests/ --strict
 
 > `bashunit test --skip-env-file`
 
-Skip loading the `.env` file and use the current shell environment only.
+Ignore the settings in `.env` and `.bashunitrc` and use the current shell environment only. [Named suites](/configuration#named-suites) still work.
 
 By default, bashunit loads variables from `.env` which can override environment
 variables set in your shell. Use `--skip-env-file` when you want to:
@@ -1505,19 +1598,30 @@ bashunit bench --filter "parse"
 | `-s, --simple` | Simple output |
 | `--detailed` | Detailed output (default) |
 | `-vvv, --verbose` | Show execution details |
-| `--skip-env-file` | Skip `.env` loading, use shell environment only |
+| `--skip-env-file` | Ignore the settings in `.env` and `.bashunitrc` |
 | `-l, --login` | Run in login shell context |
 | `--no-color` | Disable colored output (honors `NO_COLOR`) |
 | `-h, --help` | Show the bench help |
 
 ## watch
 
-> `bashunit watch [path] [test-options]`
+> `bashunit watch [path...] [test-options]`
 
 Dedicated watch subcommand that uses **OS file-event notifications** (no
 polling) to re-run tests as soon as a `.sh` file changes. Any option accepted
-by `bashunit test` is also accepted here, in any position: the path is whichever
-argument is not an option or an option's value.
+by `bashunit test` is also accepted here, in any position: a path is every
+argument that is not an option or an option's value. With `--id`, the selected test
+file is watched by default. An explicit file is watched regardless of its
+extension. An explicit directory watches its `.sh` files while rerunning the
+selected ID.
+
+A path can name tests, as in `tests/login_test.sh::test_login` or
+`tests/login_test.sh:12`. If there is a `src/` directory at the start, it is watched
+as well, like with [`--watch`](#watch-mode).
+
+Failed tests keep the watch loop running so the next edit can rerun them. So does a
+watched file that is gone for a while, for example when git changes the branch: the
+tests run again when it is back. Invalid test options end the command with an error.
 
 When neither `inotifywait` nor `fswatch` is installed, it no longer fails:
 it falls back to a **pure-shell polling loop** and prints a short notice.
@@ -1531,14 +1635,23 @@ instant, event-driven triggers.
 # Watch current directory
 bashunit watch
 
-# Watch the tests/ directory
+# Watch the tests/ directory, and src/ if there is one
 bashunit watch tests/
+
+# Rerun one test when its file or src/ changes
+bashunit watch tests/login_test.sh::test_login
 
 # Watch and filter by name
 bashunit watch tests/ --filter user
 
 # Watch with simple output
 bashunit watch tests/ --simple
+
+# Rerun one exact test when its file changes
+bashunit watch --id 'tests/login_test.sh::test_login'
+
+# Watch source files while rerunning one exact test
+bashunit watch src/ --id 'tests/login_test.sh::test_login'
 ```
 :::
 
@@ -1612,7 +1725,9 @@ bashunit init spec
 > Created tests/bootstrap.sh
 > Created tests/example_test.sh
 > Created .github/workflows/tests.yml
+> Created .env
 > bashunit initialized in tests
+> Run the tests: lib/bashunit
 ```
 :::
 
@@ -1637,9 +1752,13 @@ bashunit upgrade
 ```
 ```[Output]
 > Upgrading bashunit to latest version
+> Checksum verified (<sha256>)
 > bashunit upgraded successfully to latest version <x.y.z>
+> What changed: https://github.com/TypedDevs/bashunit/releases/tag/<x.y.z>
 ```
 :::
+
+The download is checked against the release `checksum` asset before it replaces the installed binary, with the same `BASHUNIT_VERIFY_CHECKSUM` rules as [`install.sh`](/installation#install-sh): a mismatch always stops the upgrade, `true` also stops it when the checksum cannot be checked, and `false` skips the check.
 
 ## Global Options
 
@@ -1713,7 +1832,7 @@ An argument that looks like an option but matches nothing is an error, not a tes
 bashunit --parralel tests/
 ```
 ```[Output]
-Error: unknown option '--parralel'. Run 'bashunit test --help' to list the available options.
+Error: unknown option '--parralel', did you mean '--parallel'? Run 'bashunit test --help' to list the available options.
 ```
 
 Without this, `--parralel` ran the suite **sequentially** and still exited `0`, and

@@ -2,7 +2,7 @@
 
 ##
 # Returns to the directory bashunit was started from, undoing any `cd` a test
-# file performed in `set_up_before_script` (#532).
+# file performed in `set_up_before_script`.
 #
 # A failure here is not recoverable: every later test file is discovered and
 # sourced through a path relative to this directory, so silently staying put
@@ -23,9 +23,9 @@ function bashunit::runner::restore_workdir() {
 }
 
 ##
-# Whether the running Bash has a reliable `set -o pipefail`. Bash 3.0 shipped a
-# broken pipefail (a failing pipeline can wrongly report success), which makes
-# `--strict` unsound; on 3.0 we fall back to `set -eu` without pipefail.
+# Whether the running Bash has a reliable `set -o pipefail`. While it is on,
+# Bash 3.0 reports any failing external command or subshell as a success, which
+# makes `--strict` unsound; on 3.0 we fall back to `set -eu` without pipefail.
 # Returns: 0 when pipefail is reliable (Bash >= 3.1), 1 otherwise.
 ##
 function bashunit::runner::_supports_reliable_pipefail() {
@@ -33,6 +33,34 @@ function bashunit::runner::_supports_reliable_pipefail() {
     return 0
   fi
   [ "${BASH_VERSINFO[0]:-0}" -eq 3 ] && [ "${BASH_VERSINFO[1]:-0}" -ge 1 ]
+}
+
+# Turns pipefail on where it can be trusted, and off where it cannot.
+function bashunit::runner::set_reliable_pipefail() {
+  if bashunit::runner::_supports_reliable_pipefail; then
+    set -o pipefail
+  else
+    set +o pipefail
+  fi
+}
+
+# Applies the shell mode of a test: strict, errexit when its file asks for it, or neither.
+# Bash does not tell which command ended a test, so a trap notes it.
+function bashunit::runner::set_shell_mode() {
+  set +euo pipefail
+  if bashunit::env::is_strict_mode_enabled; then
+    set -u
+    bashunit::runner::set_reliable_pipefail
+  elif [ "$_BASHUNIT_PROVIDER_MAP_ERREXIT" != true ]; then
+    return 0
+  fi
+  # The file can have set such a trap itself. The first words of this one still see the command,
+  # and up to Bash 5.0, a second line would count for the line of the command.
+  if [ -z "$_BASHUNIT_RUNNER_FILE_ERR_TRAP" ]; then
+    set -E
+    trap 'for _BASHUNIT_FAILED in "${#PIPESTATUS[@]} $BASH_COMMAND"; do break; done; bashunit::runner::note_failure' ERR
+  fi
+  set -e
 }
 
 # Caches BASHUNIT_COVERAGE into _BASHUNIT_COVERAGE_ON ("1"|"0") so hot-path checks
@@ -57,6 +85,15 @@ function bashunit::runner::source_login_shell_profiles() {
   [ -f ~/.profile ] && source ~/.profile 2>/dev/null || true
 }
 
+# Names the code that runs now, for the place of a failure in it. The place itself is
+# looked up when it is needed, because that costs a subshell.
+# Arguments: $1 - a test or a hook of the file, empty while the file loads, $2 - the file
+function bashunit::runner::set_location_of() {
+  _BASHUNIT_TEST_LOCATION="" _BASHUNIT_TEST_FAILURE_LINE=""
+  _BASHUNIT_TEST_LOCATION_FN=$1
+  _BASHUNIT_TEST_LOCATION_FILE=$2
+}
+
 function bashunit::runner::export_test_identity() {
   local test_file=$1
   local fn_name=$2
@@ -64,18 +101,7 @@ function bashunit::runner::export_test_identity() {
   local file_ordinal=${_BASHUNIT_REPORTS_FILE_ORDINAL:-0}
   local test_ordinal=${_BASHUNIT_RUNNER_RESULT_ORDINAL:-0}
   export BASHUNIT_CURRENT_TEST_ID="${_BASHUNIT_HELPER_ID_OUT}_${file_ordinal}_${test_ordinal}"
-  # Carry the inputs; do not resolve. Reading the definition line costs a
-  # subshell, and only a failure message and a report row ever ask for it
-  # (#1346). Cleared per test so a previous test's line cannot answer for this
-  # one.
-  #
-  # The inputs are deliberately NOT exported. Every consumer runs in a fork of
-  # this shell, which inherits them anyway, while an exec'd process gets a name
-  # its own shell never defined. That is how a standalone `bashunit -a` used to
-  # report the location of whichever test had launched it.
-  _BASHUNIT_TEST_LOCATION=""
-  _BASHUNIT_TEST_LOCATION_FILE=$test_file
-  _BASHUNIT_TEST_LOCATION_FN=$fn_name
+  bashunit::runner::set_location_of "$fn_name" "$test_file"
   export _BASHUNIT_TEST_LOCATION
   if [ "${_BASHUNIT_COVERAGE_ON:-0}" = 1 ]; then
     export _BASHUNIT_COVERAGE_CURRENT_TEST_FILE="$test_file"
@@ -83,18 +109,9 @@ function bashunit::runner::export_test_identity() {
   fi
 }
 
-##
-# Resolves the running test's location, once, if anything asks for it.
-#
-# The lookup below forks a subshell, which measured 1.08ms per call on macOS
-# arm64 (bash 3.2.57) -- about 2.7s across this suite when every test paid it
-# up front. A passing test never reads the result, and reports are opt-in, so
-# the cost now falls only where the line is actually rendered (#1346).
-#
-# A caller inside `$( )` loses the assignment with its subshell, which only
-# means the next one resolves again: correct either way, and the failure path
-# is not hot.
-##
+# Resolve the test location lazily because definition lookup forks.
+# A caller in a capture subshell loses the cache, so a later lookup repeats
+# correctly without adding work to passing tests.
 function bashunit::runner::ensure_test_location() {
   if [ -n "${_BASHUNIT_TEST_LOCATION:-}" ]; then
     return 0
@@ -108,6 +125,20 @@ function bashunit::runner::ensure_test_location() {
     "${_BASHUNIT_TEST_LOCATION_FILE:-}" "$_BASHUNIT_TEST_LOCATION_FN"
 }
 
+_BASHUNIT_RUNNER_FUNCTION_LOCATION_OUT=""
+
+# Writes "<file>:<line>" of a function into _BASHUNIT_RUNNER_FUNCTION_LOCATION_OUT.
+# Arguments: $1 - function, $2 - file to name when there is no such function
+function bashunit::runner::function_location_to_slot() {
+  local definition
+  definition="$(bashunit::helper::function_places "$2" "$1")" || true
+  definition=${definition#* }
+  _BASHUNIT_RUNNER_FUNCTION_LOCATION_OUT=$2
+  case "$definition" in
+  [0-9]*' '*) _BASHUNIT_RUNNER_FUNCTION_LOCATION_OUT="${definition#* }:${definition%% *}" ;;
+  esac
+}
+
 ##
 # Resolves "<test_file>:<line>" for a test function and writes it into the
 # global _BASHUNIT_TEST_LOCATION, using `declare -F` under `extdebug` to read
@@ -119,22 +150,8 @@ function bashunit::runner::resolve_test_location() {
   local test_file=$1
   local fn_name=$2
 
-  # Enable extdebug only inside the command-substitution subshell so it never
-  # leaks into the parent shell. Turning it back off is not symmetric, and the
-  # asymmetry moved inside the supported range (#808, #1354):
-  #
-  #   3.00.22, 3.2.57, 4.0, 4.1, 4.2, 4.3   `shopt -u extdebug` leaves
-  #                                          errtrace/functrace as they were
-  #   4.4, 5.2.37, 5.3.15                    it clears both, even if they were
-  #                                          on beforehand
-  #
-  # So from 4.4 on, disabling extdebug in this shell silently clears `set -E`
-  # and `set -T` -- which is exactly what --strict error tracing runs on. A
-  # rewrite that drops this subshell has to save and restore both.
   local def line=""
-  def="$(shopt -s extdebug; declare -F "$fn_name" 2>/dev/null)" || true
-
-  # `declare -F` (with extdebug) prints "<name> <line> <file>".
+  def="$(bashunit::helper::function_places "$test_file" "$fn_name")" || true
   if [ -n "$def" ]; then
     line=${def#* }
     line=${line%% *}
@@ -147,11 +164,15 @@ function bashunit::runner::resolve_test_location() {
   fi
 }
 
-# Writes the interpolated test-function name into _BASHUNIT_RUNNER_INTERP_OUT.
+_BASHUNIT_RUNNER_INTERP_OUT=""
+
+# Writes the interpolated test-function name into _BASHUNIT_RUNNER_INTERP_OUT. A name
+# without "::N::" does not say the arguments, so the result lines add them.
 # Arguments: $1 fn_name, $@ test arguments
 function bashunit::runner::apply_interpolated_title() {
   local fn_name=$1
   shift
+  bashunit::state::set_test_row "$@"
 
   # Only "::N::"-style names interpolate; skip the capture fork for the rest.
   case "$fn_name" in
@@ -167,6 +188,7 @@ function bashunit::runner::apply_interpolated_title() {
   interpolated="$(bashunit::helper::interpolate_function_name "$fn_name" "$@")"
   if [ "$interpolated" != "$fn_name" ]; then
     bashunit::state::set_current_test_interpolated_function_name "$interpolated"
+    bashunit::state::set_test_row
   else
     bashunit::state::reset_current_test_interpolated_function_name
   fi
@@ -175,11 +197,11 @@ function bashunit::runner::apply_interpolated_title() {
 
 # Per-test duration is consumed by --profile, --verbose, report files, and the
 # execution-time display. When none are active we can skip the clock reads,
-# which matters when the clock forks an interpreter (#765).
+# which matters when the clock forks an interpreter.
 function bashunit::runner::needs_test_duration() {
   bashunit::env::is_profile_enabled && return 0
   bashunit::env::is_verbose_enabled && return 0
-  bashunit::reports::is_enabled && return 0
+  bashunit::reports::needs_durations && return 0
   bashunit::env::is_show_execution_time_enabled && return 0
   return 1
 }

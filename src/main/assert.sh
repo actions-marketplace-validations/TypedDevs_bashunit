@@ -4,7 +4,7 @@
 
 function bashunit::main::is_assertion_function() {
   local name="$1"
-  declare -F "assert_$name" &>/dev/null || declare -F "$name" &>/dev/null
+  bashunit::helper::is_function "assert_$name" || bashunit::helper::is_function "$name"
 }
 
 # Check if assertion operates on exit codes
@@ -71,15 +71,16 @@ function bashunit::main::exec_assert() {
   if ! type "$assert_fn" >/dev/null 2>&1; then
     assert_fn="assert_$assert_fn"
     if ! type "$assert_fn" >/dev/null 2>&1; then
-      echo "Function $original_assert_fn does not exist." 1>&2
+      local closest end="."
+      closest=$(bashunit::suggest::closest_assertion "$original_assert_fn")
+      [ -z "$closest" ] || end=", did you mean '$closest'?"
+      printf 'Function %s does not exist%s\n' "$original_assert_fn" "$end" >&2
       exit 127
     fi
   fi
 
-  # Every assertion needs at least one argument. Without this guard args_count is
-  # 0, so the last_index below is -1: Bash 3.x has no negative subscripts, so the
-  # expansion failed with a raw `bad array subscript` and the run still exited 0
-  # (#877).
+  # Require an argument before computing last_index, since Bash 3.x rejects
+  # the negative subscript produced by an empty array.
   if [ "$args_count" -lt 1 ]; then
     printf "%sError: assert %s requires at least one argument.%s\n" \
       "${_BASHUNIT_COLOR_FAILED}" "$original_assert_fn" "${_BASHUNIT_COLOR_DEFAULT}" >&2

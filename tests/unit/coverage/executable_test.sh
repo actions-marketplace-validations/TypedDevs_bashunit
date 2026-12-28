@@ -126,10 +126,55 @@ function test_coverage_is_executable_line_returns_false_for_shebang() {
   assert_equals "no" "$result"
 }
 
-function test_coverage_is_executable_line_returns_false_for_function_declaration() {
-  local result
-  result=$(bashunit::coverage::is_executable_line 'function my_func() {' 2 && echo "yes" || echo "no")
-  assert_equals "no" "$result"
+# Both rule sets, because the reports use one or the other.
+function assert_executable() { # $1 = 1 or 0, $2 = line
+  local result=0
+  bashunit::coverage::is_executable_line "$2" 2 && result=1
+  assert_same "$1" "$result"
+  assert_same "$1" "$(printf '%s\n' "$2" |
+    env LC_ALL=C "$AWK" "$(bashunit::coverage::awk_rules)"'{ print bu_is_executable($0) }')"
+}
+
+function provide_declarations() {
+  bashunit::data_set 'function my_func() {'
+  bashunit::data_set '  my_func() {'
+  bashunit::data_set 'my_func ()'
+  bashunit::data_set 'function my_func {'
+  bashunit::data_set 'function my_func'
+  bashunit::data_set 'my_func() { # a comment'
+  bashunit::data_set 'my_func() # a comment'
+  bashunit::data_set 'function my_func # a comment'
+  bashunit::data_set 'my_func() ('
+  bashunit::data_set 'deploy-app() {'
+  bashunit::data_set 'function build.site {'
+  bashunit::data_set 'año_nuevo() {'
+  bashunit::data_set 'über() {'
+  bashunit::data_set '2fa() {'
+}
+
+# @data_provider provide_declarations
+function test_coverage_a_declaration_is_not_executable() {
+  assert_executable 0 "$1"
+}
+
+function provide_statements_like_declarations() {
+  bashunit::data_set 'my_func() { echo 1; }'
+  bashunit::data_set 'function my_func { echo 1; } # a comment'
+  bashunit::data_set 'my_func() (cd /; ls)'
+  bashunit::data_set 'my_func() ((x > 0))'
+  bashunit::data_set 'list=()'
+  bashunit::data_set 'list+=()'
+  bashunit::data_set 'local list=()'
+  bashunit::data_set 'functions list'
+  bashunit::data_set 'deploy-app --now'
+  bashunit::data_set 'mkdir {src,lib}'
+  bashunit::data_set 'x=$(get)'
+  bashunit::data_set 'grep "main()" {'
+}
+
+# @data_provider provide_statements_like_declarations
+function test_coverage_a_statement_like_a_declaration_is_executable() {
+  assert_executable 1 "$1"
 }
 
 function test_coverage_is_executable_line_returns_false_for_empty_line() {
@@ -285,54 +330,23 @@ function test_coverage_is_executable_line_returns_false_for_done_with_append_red
   assert_equals "no" "$result"
 }
 
-# --- _ends_with_continuation (#722) -----------------------------------------
+# --- bu_ends_with_continuation (#722) ---------------------------------------
 
-function test_coverage_ends_with_continuation_true_for_single_trailing_backslash() {
-  local result
-  result=$(bashunit::coverage::_ends_with_continuation 'echo foo \' && echo "yes" || echo "no")
-  assert_equals "yes" "$result"
+function provide_line_ends() {
+  bashunit::data_set 1 'echo foo \'
+  bashunit::data_set 1 '  some_command --flag \'
+  bashunit::data_set 0 'echo foo'
+  bashunit::data_set 0 'echo foo \\'
+  bashunit::data_set 1 'echo foo \\\'
+  bashunit::data_set 0 'echo foo \ '
+  bashunit::data_set 0 '# a trailing slash in a comment \'
+  bashunit::data_set 0 ''
 }
 
-function test_coverage_ends_with_continuation_true_for_indented_continuation() {
-  local result
-  result=$(bashunit::coverage::_ends_with_continuation '  some_command --flag \' && echo "yes" || echo "no")
-  assert_equals "yes" "$result"
-}
-
-function test_coverage_ends_with_continuation_false_for_no_backslash() {
-  local result
-  result=$(bashunit::coverage::_ends_with_continuation 'echo foo' && echo "yes" || echo "no")
-  assert_equals "no" "$result"
-}
-
-function test_coverage_ends_with_continuation_false_for_escaped_backslash() {
-  local result
-  result=$(bashunit::coverage::_ends_with_continuation 'echo foo \\' && echo "yes" || echo "no")
-  assert_equals "no" "$result"
-}
-
-function test_coverage_ends_with_continuation_true_for_three_backslashes() {
-  local result
-  result=$(bashunit::coverage::_ends_with_continuation 'echo foo \\\' && echo "yes" || echo "no")
-  assert_equals "yes" "$result"
-}
-
-function test_coverage_ends_with_continuation_false_for_trailing_whitespace_after_backslash() {
-  local result
-  result=$(bashunit::coverage::_ends_with_continuation 'echo foo \ ' && echo "yes" || echo "no")
-  assert_equals "no" "$result"
-}
-
-function test_coverage_ends_with_continuation_false_for_comment_line() {
-  local result
-  result=$(bashunit::coverage::_ends_with_continuation '# a trailing slash in a comment \' && echo "yes" || echo "no")
-  assert_equals "no" "$result"
-}
-
-function test_coverage_ends_with_continuation_false_for_empty_line() {
-  local result
-  result=$(bashunit::coverage::_ends_with_continuation '' && echo "yes" || echo "no")
-  assert_equals "no" "$result"
+# @data_provider provide_line_ends
+function test_coverage_knows_lines_that_go_on_in_the_next_one() {
+  assert_same "$1" "$(printf '%s\n' "$2" |
+    "$AWK" "$(bashunit::coverage::awk_rules)"'{ print bu_ends_with_continuation($0) }')"
 }
 
 # --- get_all_line_hits continuation propagation (#722) ----------------------

@@ -7,9 +7,11 @@
 # first step, so the definition of "what is an ANSI escape sequence" for
 # report output lives in exactly one place instead of one regex per format.
 function bashunit::reports::__strip_ansi() {
-  printf '%s' "$1" | sed -e 's/\x1b\[[0-9;]*[a-zA-Z]//g'
+  printf '%s' "$1" | bashunit::str::edit_bytes $'s/\x1b\\[[0-9;]*[a-zA-Z]//g'
 }
 
+_BASHUNIT_REPORTS_TEST_FAILURE_LINES=()
+_BASHUNIT_REPORTS_TEST_FUNCTIONS=()
 _BASHUNIT_REPORTS_TEST_FILES=()
 _BASHUNIT_REPORTS_TEST_NAMES=()
 _BASHUNIT_REPORTS_TEST_STATUSES=()
@@ -19,6 +21,8 @@ _BASHUNIT_REPORTS_TEST_FAILURES=()
 _BASHUNIT_REPORTS_TEST_LINES=()
 _BASHUNIT_REPORTS_TEST_RETRIES=()
 _BASHUNIT_REPORTS_TEST_OUTPUTS=()
+# Where the values of a failed comparison are, see leave_compared_values.
+_BASHUNIT_REPORTS_TEST_COMPARED=()
 
 # The captured output of the test about to be recorded. The runner sets this
 # once per test before the add_test_* dispatch, so the report writers can carry
@@ -30,8 +34,12 @@ _BASHUNIT_REPORTS_CONTROL_RECORD_ORDINAL=0
 _BASHUNIT_REPORTS_WORKER_RECORD_ORDINAL=0
 _BASHUNIT_REPORTS_RECORD_SCOPE=control
 
+# Arguments: $1 - what the test printed, $2 - the results in it, which the reports have apart
 function bashunit::reports::set_current_test_output() {
   _BASHUNIT_REPORTS_CURRENT_OUTPUT="$1"
+  if [ -n "${2-}" ] && bashunit::reports::is_enabled; then
+    _BASHUNIT_REPORTS_CURRENT_OUTPUT="$(bashunit::runner::extract_assertion_runtime_output "$1" "$2")"
+  fi
 }
 
 function bashunit::reports::add_test_snapshot() {
@@ -39,11 +47,11 @@ function bashunit::reports::add_test_snapshot() {
 }
 
 function bashunit::reports::add_test_incomplete() {
-  bashunit::reports::add_test "$1" "$2" "$3" "$4" "incomplete"
+  bashunit::reports::add_test "$1" "$2" "$3" "$4" "incomplete" "${5-}"
 }
 
 function bashunit::reports::add_test_skipped() {
-  bashunit::reports::add_test "$1" "$2" "$3" "$4" "skipped"
+  bashunit::reports::add_test "$1" "$2" "$3" "$4" "skipped" "${5-}"
 }
 
 function bashunit::reports::add_test_passed() {
@@ -71,13 +79,22 @@ function bashunit::reports::add_test_flaky() {
 
 # Returns 0 when any report output is requested.
 function bashunit::reports::is_enabled() {
+  [ -n "${BASHUNIT_REPORT_TAP:-}" ] ||
+    bashunit::env::is_tap_output_enabled ||
+    bashunit::reports::needs_durations
+}
+
+function bashunit::reports::has_json() {
+  [ -n "${BASHUNIT_REPORT_JSON:-}" ] || bashunit::env::is_json_output_enabled
+}
+
+# Returns 0 when a report is requested that says how long a test took: any but TAP.
+function bashunit::reports::needs_durations() {
   [ -n "${BASHUNIT_LOG_JUNIT:-}" ] ||
     [ -n "${BASHUNIT_REPORT_HTML:-}" ] ||
     [ -n "${BASHUNIT_LOG_GHA:-}" ] ||
-    [ -n "${BASHUNIT_REPORT_TAP:-}" ] ||
-    [ -n "${BASHUNIT_REPORT_JSON:-}" ] ||
+    bashunit::reports::has_json ||
     [ -n "${BASHUNIT_REPORT_MD:-}" ] ||
-    bashunit::env::is_json_output_enabled ||
     bashunit::env::is_junit_output_enabled ||
     bashunit::env::should_append_step_summary ||
     bashunit::env::should_print_gha_annotations
@@ -88,25 +105,34 @@ function bashunit::reports::add_test() {
   bashunit::reports::is_enabled || return 0
 
   local file="$1"
-  local test_name="$2"
+  bashunit::reports::valid_text_to_slot "$2"
+  local test_name=$_BASHUNIT_REPORTS_VALID_TEXT_OUT
   local duration="$3"
   local assertions="$4"
   local status="$5"
-  local failure_message="${6:-}"
+  bashunit::reports::valid_text_to_slot "${6:-}"
+  local failure_message=$_BASHUNIT_REPORTS_VALID_TEXT_OUT
   local retries="${7:-0}"
-  local test_output="$_BASHUNIT_REPORTS_CURRENT_OUTPUT"
+  local failure_line="${_BASHUNIT_REPORTS_CURRENT_FAILURE_LINE:-}"
+  case "$failure_line" in
+  '' | *[!0-9]*) failure_line="" ;;
+  esac
+  bashunit::reports::valid_text_to_slot "$_BASHUNIT_REPORTS_CURRENT_OUTPUT"
+  local test_output=$_BASHUNIT_REPORTS_VALID_TEXT_OUT
   _BASHUNIT_REPORTS_CURRENT_OUTPUT=""
 
-  # Capture the line number from the current test location ("file:line"),
-  # but only when it belongs to this test's file, so a stale location from a
-  # prior test never mislabels this entry. Resolved here rather than per test:
-  # reports are opt-in and this function has already returned when they are off
-  # (#1346).
+  # Resolve file:line only for enabled reports, and require the current file so
+  # stale locations from an earlier test cannot mislabel the row.
   bashunit::runner::ensure_test_location
   local line=""
   case "${_BASHUNIT_TEST_LOCATION:-}" in
     "$file":*) line="${_BASHUNIT_TEST_LOCATION##*:}" ;;
   esac
+
+  local compared=${_BASHUNIT_REPORTS_CURRENT_COMPARED:-}
+  if [ -n "$compared" ] && [ ! -f "$compared.expected" ]; then
+    compared=""
+  fi
 
   # Sidecars avoid Bash 3's bytewise read on large diagnostics.
   if bashunit::parallel::is_enabled; then
@@ -141,10 +167,11 @@ function bashunit::reports::add_test() {
     fi
     if [ "$write_failed" = false ]; then
       printf '%s\0' "$file" "$test_name" "$status" "$duration" "$assertions" "$line" "$retries" \
-        "$has_failure" "$has_output" >"$record" 2>/dev/null || write_failed=true
+        "$has_failure" "$has_output" "${_BASHUNIT_REPORTS_CURRENT_FUNCTION:-}" "$failure_line" "$compared" \
+        >"$record" 2>/dev/null || write_failed=true
     fi
     if [ "$write_failed" = false ]; then
-      # A 26-byte builtin append publishes the complete row in completion order.
+      # A 26-byte builtin append publishes the complete row.
       printf '%s\n' "$record_token" >>"${REPORTS_OUTPUT_PATH:-/dev/null}" 2>/dev/null || write_failed=true
     fi
     if [ "$write_failed" = true ]; then
@@ -152,6 +179,9 @@ function bashunit::reports::add_test() {
     fi
   fi
 
+  _BASHUNIT_REPORTS_TEST_COMPARED[${#_BASHUNIT_REPORTS_TEST_FILES[@]}]=$compared
+  _BASHUNIT_REPORTS_TEST_FAILURE_LINES[${#_BASHUNIT_REPORTS_TEST_FILES[@]}]="$failure_line"
+  _BASHUNIT_REPORTS_TEST_FUNCTIONS[${#_BASHUNIT_REPORTS_TEST_FILES[@]}]="${_BASHUNIT_REPORTS_CURRENT_FUNCTION:-}"
   _BASHUNIT_REPORTS_TEST_FILES[${#_BASHUNIT_REPORTS_TEST_FILES[@]}]="$file"
   _BASHUNIT_REPORTS_TEST_NAMES[${#_BASHUNIT_REPORTS_TEST_NAMES[@]}]="$test_name"
   _BASHUNIT_REPORTS_TEST_STATUSES[${#_BASHUNIT_REPORTS_TEST_STATUSES[@]}]="$status"
@@ -161,11 +191,32 @@ function bashunit::reports::add_test() {
   _BASHUNIT_REPORTS_TEST_LINES[${#_BASHUNIT_REPORTS_TEST_LINES[@]}]="$line"
   _BASHUNIT_REPORTS_TEST_RETRIES[${#_BASHUNIT_REPORTS_TEST_RETRIES[@]}]="$retries"
   _BASHUNIT_REPORTS_TEST_OUTPUTS[${#_BASHUNIT_REPORTS_TEST_OUTPUTS[@]}]="$test_output"
+
+  if bashunit::env::is_tap_stream_enabled; then
+    bashunit::reports::print_tap_result $((${#_BASHUNIT_REPORTS_TEST_NAMES[@]} - 1))
+  fi
+}
+
+_BASHUNIT_REPORTS_SPOOLED_FIELD_OUT=""
+
+# Reads the failure or the output of a spooled row into the slot. Each ends with a mark, so
+# line ends stay, and a text that was not written to its end is noticed.
+# Arguments: $1 - the file
+function bashunit::reports::__spooled_field_to_slot() {
+  if [ ! -f "$1" ]; then
+    printf 'bashunit: missing report field %s\n' "$1" >&2
+    return 1
+  fi
+  _BASHUNIT_REPORTS_SPOOLED_FIELD_OUT=$(<"$1")
+  case "$_BASHUNIT_REPORTS_SPOOLED_FIELD_OUT" in
+  *_) _BASHUNIT_REPORTS_SPOOLED_FIELD_OUT=${_BASHUNIT_REPORTS_SPOOLED_FIELD_OUT%?} ;;
+  *) printf 'bashunit: incomplete report field %s\n' "$1" >&2 && return 1 ;;
+  esac
 }
 
 ##
-# Replays rows spooled by parallel workers into the report arrays in publication
-# order. Called once in the parent before any report is generated;
+# Replays rows spooled by parallel workers into the report arrays, in the order of a
+# sequential run. Called once in the parent before any report is generated;
 # a no-op sequentially, where add_test filled the arrays directly.
 ##
 function bashunit::reports::load_spooled() {
@@ -183,6 +234,8 @@ function bashunit::reports::load_spooled() {
   # therefore in both places, and replaying it appended a second copy: a failing
   # set_up_before_script was reported as two failed tests where the console
   # summary of the same run said one.
+  _BASHUNIT_REPORTS_TEST_FAILURE_LINES=()
+  _BASHUNIT_REPORTS_TEST_FUNCTIONS=()
   _BASHUNIT_REPORTS_TEST_FILES=()
   _BASHUNIT_REPORTS_TEST_NAMES=()
   _BASHUNIT_REPORTS_TEST_STATUSES=()
@@ -191,10 +244,13 @@ function bashunit::reports::load_spooled() {
   _BASHUNIT_REPORTS_TEST_FAILURES=()
   _BASHUNIT_REPORTS_TEST_LINES=()
   _BASHUNIT_REPORTS_TEST_RETRIES=()
-  _BASHUNIT_REPORTS_TEST_OUTPUTS=()
+  _BASHUNIT_REPORTS_TEST_OUTPUTS=() _BASHUNIT_REPORTS_TEST_COMPARED=()
+
+  # Without `sort`, such as after a hook that changes PATH, only the order is another one.
+  bashunit::dependencies::run sort -o "$REPORTS_OUTPUT_PATH" "$REPORTS_OUTPUT_PATH" 2>/dev/null || true
 
   local record_token record file test_name status duration assertions failure_message line retries test_output
-  local has_failure has_output
+  local has_failure has_output test_function failure_line compared
   while IFS= read -r record_token; do
     case "$record_token" in
       *[!0-9]* | "")
@@ -220,7 +276,10 @@ function bashunit::reports::load_spooled() {
         IFS= read -r -d '' line &&
         IFS= read -r -d '' retries &&
         IFS= read -r -d '' has_failure &&
-        IFS= read -r -d '' has_output
+        IFS= read -r -d '' has_output &&
+        IFS= read -r -d '' test_function &&
+        { IFS= read -r -d '' failure_line || failure_line=""; } &&
+        { IFS= read -r -d '' compared || compared=""; }
     } <"$record"; then
       :
     else
@@ -229,27 +288,17 @@ function bashunit::reports::load_spooled() {
     fi
     failure_message=""
     test_output=""
-    if [ "$has_failure" = 1 ] && [ -f "$record.failure" ]; then
-      failure_message=$(<"$record.failure")
-      case "$failure_message" in
-      *_) failure_message="${failure_message%?}" ;;
-      *) printf 'bashunit: incomplete report field %s\n' "$record.failure" >&2; continue ;;
-      esac
-    elif [ "$has_failure" = 1 ]; then
-      printf 'bashunit: missing report field %s\n' "$record.failure" >&2
-      continue
+    if [ "$has_failure" = 1 ]; then
+      bashunit::reports::__spooled_field_to_slot "$record.failure" || continue
+      failure_message=$_BASHUNIT_REPORTS_SPOOLED_FIELD_OUT
     fi
-    if [ "$has_output" = 1 ] && [ -f "$record.output" ]; then
-      test_output=$(<"$record.output")
-      case "$test_output" in
-      *_) test_output="${test_output%?}" ;;
-      *) printf 'bashunit: incomplete report field %s\n' "$record.output" >&2; continue ;;
-      esac
-    elif [ "$has_output" = 1 ]; then
-      printf 'bashunit: missing report field %s\n' "$record.output" >&2
-      continue
+    if [ "$has_output" = 1 ]; then
+      bashunit::reports::__spooled_field_to_slot "$record.output" || continue
+      test_output=$_BASHUNIT_REPORTS_SPOOLED_FIELD_OUT
     fi
     local n=${#_BASHUNIT_REPORTS_TEST_FILES[@]}
+    _BASHUNIT_REPORTS_TEST_FAILURE_LINES[n]=$failure_line _BASHUNIT_REPORTS_TEST_COMPARED[n]=$compared
+    _BASHUNIT_REPORTS_TEST_FUNCTIONS[n]=$test_function
     _BASHUNIT_REPORTS_TEST_FILES[n]=$file
     _BASHUNIT_REPORTS_TEST_NAMES[n]=$test_name
     _BASHUNIT_REPORTS_TEST_STATUSES[n]=$status

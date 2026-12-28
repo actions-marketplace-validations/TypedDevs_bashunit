@@ -2,6 +2,12 @@
 
 # The run lifecycle: dispatch to the runner, aggregate, report, clean up.
 
+# Shared by the run phases below, so none of them passes the file list through
+# a $() capture, which would fork and split paths that contain spaces.
+_BASHUNIT_MAIN_TEST_FILES=()
+_BASHUNIT_MAIN_TEST_FILES_COUNT=0
+_BASHUNIT_MAIN_EXIT_CODE=0
+
 function bashunit::main::exec_tests() {
   _BASHUNIT_STOP_REQUESTED=false
   local filter=$1
@@ -9,38 +15,66 @@ function bashunit::main::exec_tests() {
   local exclude_tag_filter="${3:-}"
   shift 3
 
-  # Bash 3.0 compatible: collect files into array
-  local test_files
-  local test_files_count=0
-  # load_test_files falls back to BASHUNIT_DEFAULT_PATH when handed no files,
-  # which is right only when the caller named no path. When they named one that
-  # selected nothing, the fallback answered a question they did not ask -- with
-  # a green run over the default suite (#1263). Skip discovery entirely there
-  # and let the empty selection render as "No tests found".
+  bashunit::main::collect_test_files "$filter" "$@"
+  bashunit::main::require_test_files_or_exit
+  bashunit::main::narrow_test_files
+  bashunit::main::prepare_run "$filter"
+
+  bashunit::runner::load_test_files "$filter" "$tag_filter" "$exclude_tag_filter" "${_BASHUNIT_MAIN_TEST_FILES[@]}"
+
+  # Nothing ran, so there are no results to render, no reports to write and no
+  # rerun cache to update. An empty selection is a valid answer to a query, so
+  # this exits 0 where a real run would exit 1 with "No tests found".
+  if bashunit::env::is_list_enabled; then
+    bashunit::console_results::print_lookalikes "$_BASHUNIT_RUNNER_LOOKALIKES" >&2
+    bashunit::runner::list_render_summary
+    bashunit::env::cleanup_run_output_dir
+    if [ "$_BASHUNIT_LIST_INCOMPLETE" = true ]; then
+      exit 1
+    fi
+    exit 0
+  fi
+
+  bashunit::main::print_run_results
+  bashunit::main::write_reports
+  bashunit::main::finish_run
+}
+
+function bashunit::main::collect_test_files() {
+  local filter=$1
+  shift
+
+  _BASHUNIT_MAIN_TEST_FILES=()
+  _BASHUNIT_MAIN_TEST_FILES_COUNT=0
+  # Fall back to BASHUNIT_DEFAULT_PATH only when no path was given. An explicit
+  # path selecting nothing must stay empty and render No tests found.
   local _line
   if [ "$#" -gt 0 ] || [ "${_BASHUNIT_MAIN_PATHS_GIVEN:-false}" != true ]; then
     while IFS= read -r _line; do
       [ -z "$_line" ] && continue
-      test_files[test_files_count]="$_line"
-      test_files_count=$((test_files_count + 1))
+      _BASHUNIT_MAIN_TEST_FILES[_BASHUNIT_MAIN_TEST_FILES_COUNT]="$_line"
+      _BASHUNIT_MAIN_TEST_FILES_COUNT=$((_BASHUNIT_MAIN_TEST_FILES_COUNT + 1))
     done < <(bashunit::helper::load_test_files "$filter" "$@")
   fi
 
-  bashunit::internal_log "exec_tests" "filter:$filter" "files:${test_files[*]:-}"
+  bashunit::internal_log "exec_tests" "filter:$filter" "files:${_BASHUNIT_MAIN_TEST_FILES[*]:-}"
+}
 
-  # Only when the caller named no path at all: with nothing to go on, the help
-  # dump is the answer. A path they DID name that holds no test files is an
-  # empty selection instead, so it falls through to "No tests found" -- the same
-  # shape an empty shard has. Without that distinction zero files here meant
-  # "use BASHUNIT_DEFAULT_PATH", and `bashunit empty_dir/` ran the default
-  # suite and exited 0, reporting a pass for tests the caller never asked for
-  # and never saw named (#1263).
-  if [ "$test_files_count" -eq 0 ] && [ "${_BASHUNIT_MAIN_PATHS_GIVEN:-false}" != true ]; then
-    printf "%sError: At least one file path is required.%s\n" "${_BASHUNIT_COLOR_FAILED}" "${_BASHUNIT_COLOR_DEFAULT}"
+function bashunit::main::require_test_files_or_exit() {
+  # Show help only with no path. An explicit empty directory or shard is an
+  # empty selection, without discovery falling back to the default suite.
+  if [ "$_BASHUNIT_MAIN_TEST_FILES_COUNT" -eq 0 ] && [ "${_BASHUNIT_MAIN_PATHS_GIVEN:-false}" != true ]; then
+    local message="Error: At least one file path is required."
+    if bashunit::env::is_machine_output_enabled && ! bashunit::env::is_list_enabled; then
+      _BASHUNIT_TEST_ARGUMENT_ERRORS=true bashunit::main::abort_argument_error '%s\n' "$message"
+    fi
+    printf '%s%s%s\n' "$_BASHUNIT_COLOR_FAILED" "$message" "$_BASHUNIT_COLOR_DEFAULT"
     bashunit::console_header::print_help
     exit 1
   fi
+}
 
+function bashunit::main::narrow_test_files() {
   # Keep only the test files git reports as touched since the ref. This narrows
   # after the "at least one path" guard on purpose: reaching zero files here is
   # a real answer, so it renders "No tests found" and exits 1, the same shape an
@@ -53,10 +87,10 @@ function bashunit::main::exec_tests() {
     while IFS= read -r _changed_file; do
       [ -z "$_changed_file" ] && continue
       _changed_files[${#_changed_files[@]}]="$_changed_file"
-    done < <(bashunit::helper::git_filter_changed "$_changed_ref" "${test_files[@]}")
-    test_files=("${_changed_files[@]+"${_changed_files[@]}"}")
-    test_files_count=${#test_files[@]}
-    bashunit::internal_log "changed" "ref:$_changed_ref" "files:$test_files_count"
+    done < <(bashunit::helper::git_filter_changed "$_changed_ref" "${_BASHUNIT_MAIN_TEST_FILES[@]}")
+    _BASHUNIT_MAIN_TEST_FILES=("${_changed_files[@]+"${_changed_files[@]}"}")
+    _BASHUNIT_MAIN_TEST_FILES_COUNT=${#_BASHUNIT_MAIN_TEST_FILES[@]}
+    bashunit::internal_log "changed" "ref:$_changed_ref" "files:$_BASHUNIT_MAIN_TEST_FILES_COUNT"
   fi
 
   # Split the suite across runners: keep the files whose position matches this
@@ -68,30 +102,39 @@ function bashunit::main::exec_tests() {
     _shard_total=$(bashunit::env::shard_total)
     local -a _sharded=()
     local _i=0
-    while [ "$_i" -lt "$test_files_count" ]; do
+    while [ "$_i" -lt "$_BASHUNIT_MAIN_TEST_FILES_COUNT" ]; do
       if [ "$((_i % _shard_total))" -eq "$((_shard_index - 1))" ]; then
-        _sharded[${#_sharded[@]}]="${test_files[_i]}"
+        _sharded[${#_sharded[@]}]="${_BASHUNIT_MAIN_TEST_FILES[_i]}"
       fi
       _i=$((_i + 1))
     done
-    test_files=("${_sharded[@]+"${_sharded[@]}"}")
-    test_files_count=${#test_files[@]}
-    bashunit::internal_log "shard" "index:$_shard_index" "total:$_shard_total" "files:$test_files_count"
+    _BASHUNIT_MAIN_TEST_FILES=("${_sharded[@]+"${_sharded[@]}"}")
+    _BASHUNIT_MAIN_TEST_FILES_COUNT=${#_BASHUNIT_MAIN_TEST_FILES[@]}
+    bashunit::internal_log "shard" "index:$_shard_index" "total:$_shard_total" "files:$_BASHUNIT_MAIN_TEST_FILES_COUNT"
   fi
+}
 
-  trap 'bashunit::main::cleanup INT' SIGINT
-  trap 'bashunit::main::cleanup TERM' SIGTERM
-  trap 'bashunit::main::cleanup HUP' SIGHUP
+function bashunit::main::trap_signals() {
+  local signal
+  for signal in INT TERM HUP; do
+    # shellcheck disable=SC2064
+    trap "bashunit::runner::is_signal_of_parent $BASH_SUBSHELL || bashunit::main::cleanup $signal" "$signal"
+  done
+}
+
+function bashunit::main::prepare_run() {
+  local filter=$1
+
+  bashunit::main::trap_signals
+  bashunit::runner::load_translated_errors
 
   # Resolve parallel mode once now that --parallel/--no-parallel are parsed, so
   # the per-test is_enabled reads a global instead of re-checking env + OS.
   bashunit::parallel::resolve_enabled
 
   if bashunit::env::is_parallel_run_enabled && ! bashunit::parallel::is_enabled; then
-    printf "%sWarning: Parallel tests are supported on macOS, Ubuntu, Alpine and Windows.\n" \
-      "${_BASHUNIT_COLOR_INCOMPLETE}"
-    printf "On other systems --parallel is not enabled due to inconsistent results,\n"
-    printf "particularly involving race conditions.%s " "${_BASHUNIT_COLOR_DEFAULT}"
+    printf "%sWarning: Parallel tests are supported on Linux, macOS and Windows, not on %s.%s " \
+      "${_BASHUNIT_COLOR_INCOMPLETE}" "${_BASHUNIT_UNAME:-this system}" "${_BASHUNIT_COLOR_DEFAULT}"
     printf "%sFallback using --no-parallel%s\n" "${_BASHUNIT_COLOR_SKIPPED}" "${_BASHUNIT_COLOR_DEFAULT}"
   fi
 
@@ -104,16 +147,16 @@ function bashunit::main::exec_tests() {
   bashunit::sandbox::prepare
 
   # --list is a query: stdout must be nothing but test ids, so the banner and
-  # the seed line are suppressed and the run header never prints (#1007).
+  # the seed line are suppressed and the run header never prints.
   if bashunit::env::is_list_enabled; then
     :
-  elif bashunit::env::is_tap_output_enabled; then
+  elif bashunit::env::is_tap_stream_enabled; then
     printf "TAP version 13\n"
   elif bashunit::env::is_machine_output_enabled; then
-    # json/junit print one document at the end; a banner would precede it.
+    # They print one document at the end; a banner would precede it.
     :
   else
-    bashunit::console_header::print_version_with_env "$filter" "${test_files[@]}"
+    bashunit::console_header::print_version_with_env "$filter" "${_BASHUNIT_MAIN_TEST_FILES[@]}"
   fi
 
   # Resolve the shuffle seed once (generating one if absent) so it can be printed
@@ -129,30 +172,31 @@ function bashunit::main::exec_tests() {
   fi
 
   if bashunit::env::is_verbose_enabled; then
-    if bashunit::env::is_simple_output_enabled; then
-      echo ""
+    if bashunit::env::is_list_enabled; then
+      bashunit::main::print_run_settings "$filter" >&2
+    else
+      bashunit::main::print_run_settings "$filter"
     fi
-    printf '%*s\n' "$TERMINAL_WIDTH" '' | tr ' ' '#'
-    printf "%s\n" "Filter:      ${filter:-None}"
-    printf "%s\n" "Total files: ${#test_files[@]}"
-    printf "%s\n" "Test files:"
-    printf -- "- %s\n" "${test_files[@]}"
-    printf '%*s\n' "$TERMINAL_WIDTH" '' | tr ' ' '.'
-    bashunit::env::print_verbose
-    printf '%*s\n' "$TERMINAL_WIDTH" '' | tr ' ' '#'
   fi
+}
 
-  bashunit::runner::load_test_files "$filter" "$tag_filter" "$exclude_tag_filter" "${test_files[@]}"
+function bashunit::main::print_run_settings() {
+  local filter=$1
 
-  # Nothing ran, so there are no results to render, no reports to write and no
-  # rerun cache to update. An empty selection is a valid answer to a query, so
-  # this exits 0 where a real run would exit 1 with "No tests found".
-  if bashunit::env::is_list_enabled; then
-    bashunit::runner::list_render_summary
-    bashunit::env::cleanup_run_output_dir
-    exit 0
+  if bashunit::env::is_simple_output_enabled; then
+    echo ""
   fi
+  printf '%*s\n' "$TERMINAL_WIDTH" '' | bashunit::dependencies::run tr ' ' '#'
+  printf "%s\n" "Filter:      ${filter:-None}"
+  printf "%s\n" "Total files: ${#_BASHUNIT_MAIN_TEST_FILES[@]}"
+  printf "%s\n" "Test files:"
+  printf -- "- %s\n" "${_BASHUNIT_MAIN_TEST_FILES[@]}"
+  printf '%*s\n' "$TERMINAL_WIDTH" '' | bashunit::dependencies::run tr ' ' '.'
+  bashunit::env::print_verbose
+  printf '%*s\n' "$TERMINAL_WIDTH" '' | bashunit::dependencies::run tr ' ' '#'
+}
 
+function bashunit::main::print_run_results() {
   if bashunit::parallel::is_enabled; then
     wait
   fi
@@ -177,10 +221,15 @@ function bashunit::main::exec_tests() {
     bashunit::console_results::print_risky_tests_and_reset
     bashunit::console_results::print_incomplete_tests_and_reset
     bashunit::console_results::print_skipped_tests_and_reset
+    bashunit::console_results::print_lookalikes "$_BASHUNIT_RUNNER_LOOKALIKES"
+  else
+    bashunit::console_results::print_lookalikes "$_BASHUNIT_RUNNER_LOOKALIKES" >&2
   fi
   bashunit::console_results::render_result
-  exit_code=$?
+  _BASHUNIT_MAIN_EXIT_CODE=$?
+}
 
+function bashunit::main::write_reports() {
   # Rows first, and the Markdown summary before print_profile_and_reset below
   # removes the profile records that summary reads.
   bashunit::reports::load_spooled
@@ -212,21 +261,22 @@ function bashunit::main::exec_tests() {
     bashunit::console_results::print_profile_and_reset
   fi
 
-  # Report only: it never touches exit_code, captured above. With no discovered
-  # file the helper falls back to the working directory.
+  local snapshot_output_fd=1
+  if bashunit::env::is_machine_output_enabled; then snapshot_output_fd=2; fi
   if bashunit::env::is_snapshot_report_unused_enabled; then
-    bashunit::snapshot::report_unused ${test_files[@]+"${test_files[@]}"}
+    bashunit::snapshot::report_unused ${_BASHUNIT_MAIN_TEST_FILES[@]+"${_BASHUNIT_MAIN_TEST_FILES[@]}"} \
+      >&"$snapshot_output_fd"
   fi
 
-  # In the parent, after the parallel results were aggregated: each worker
-  # resolves its own snapshots, so the used-set only exists here (#1004).
+  # Parallel workers record the snapshots they resolved. Prune after aggregation.
   if bashunit::env::is_snapshot_prune_enabled; then
-    bashunit::snapshot::prune_unused ${test_files[@]+"${test_files[@]}"}
+    bashunit::snapshot::prune_unused ${_BASHUNIT_MAIN_TEST_FILES[@]+"${_BASHUNIT_MAIN_TEST_FILES[@]}"} \
+      >&"$snapshot_output_fd"
   fi
 
   # To stdout, not to a file: GitHub reads workflow commands from the job log.
   # After load_spooled so a --parallel run annotates the rows its workers
-  # spooled, which the parent would otherwise never have seen (#1004).
+  # spooled, which the parent would otherwise never have seen.
   if bashunit::env::should_print_gha_annotations; then
     bashunit::reports::print_gha_annotations all
   fi
@@ -247,20 +297,26 @@ function bashunit::main::exec_tests() {
     bashunit::reports::generate_report_tap "$BASHUNIT_REPORT_TAP"
   fi
 
+  bashunit::main::write_coverage_reports
+
   if [ -n "$BASHUNIT_REPORT_JSON" ]; then
-    bashunit::reports::generate_report_json "$BASHUNIT_REPORT_JSON"
+    bashunit::reports::generate_report_json "$BASHUNIT_REPORT_JSON" "$_BASHUNIT_MAIN_EXIT_CODE"
   fi
 
   # The same writers, aimed at stdout instead of a file, so a pipeline needs no
   # temp file. Independent of the --report-* flags: both can be asked for in
   # one run. Only one format can be active, hence the elif.
   if bashunit::env::is_json_output_enabled; then
-    bashunit::reports::print_report_json
+    bashunit::reports::print_report_json "$_BASHUNIT_MAIN_EXIT_CODE"
   elif bashunit::env::is_junit_output_enabled; then
     bashunit::reports::print_junit_xml
+  elif bashunit::env::is_tap_output_enabled && ! bashunit::env::is_tap_stream_enabled; then
+    bashunit::reports::print_report_tap
   fi
+}
 
-  # Render the coverage reports; the data behind them was computed above.
+function bashunit::main::write_coverage_reports() {
+  # The data behind these reports was computed in write_reports, before the Markdown summary.
   if bashunit::env::is_coverage_enabled; then
     if bashunit::coverage::is_diff_enabled; then
       if bashunit::env::is_machine_output_enabled; then
@@ -283,7 +339,7 @@ function bashunit::main::exec_tests() {
         fi
       else
         printf "Error: Coverage report could not be written: '%s'.\n" "$BASHUNIT_COVERAGE_REPORT" >&2
-        exit_code=1
+        _BASHUNIT_MAIN_EXIT_CODE=1
       fi
     fi
 
@@ -294,31 +350,37 @@ function bashunit::main::exec_tests() {
     if [ -n "$BASHUNIT_COVERAGE_REPORT_HTML" ]; then
       if ! bashunit::coverage::report_html "$BASHUNIT_COVERAGE_REPORT_HTML"; then
         printf "Error: Coverage HTML report could not be written: '%s'.\n" "$BASHUNIT_COVERAGE_REPORT_HTML" >&2
-        exit_code=1
+        _BASHUNIT_MAIN_EXIT_CODE=1
       fi
     fi
 
     # Check minimum threshold
     if ! bashunit::coverage::check_threshold; then
-      exit_code=1
+      _BASHUNIT_MAIN_EXIT_CODE=1
     fi
 
     bashunit::coverage::cleanup
   fi
+}
 
+function bashunit::main::finish_run() {
   if bashunit::parallel::is_enabled; then
     bashunit::parallel::cleanup
   fi
 
   # Persist this run's failing tests so a later --rerun-failed can replay them.
-  bashunit::rerun::persist "$exit_code"
+  bashunit::rerun::persist "$_BASHUNIT_MAIN_EXIT_CODE"
 
   # The rerun cache is read from the run dir above, so clean up only after it.
   bashunit::env::cleanup_run_output_dir
   trap - EXIT
 
-  bashunit::internal_log "Finished tests" "exit_code:$exit_code"
-  exit $exit_code
+  bashunit::internal_log "Finished tests" "exit_code:$_BASHUNIT_MAIN_EXIT_CODE"
+  if [ "${_BASHUNIT_WATCH_CALLER:-}" = "$PPID" ]; then
+    # A completed run returns control to its watcher, including when tests failed.
+    exit 0
+  fi
+  exit $_BASHUNIT_MAIN_EXIT_CODE
 }
 
 function bashunit::main::exec_benchmarks() {
@@ -343,18 +405,15 @@ function bashunit::main::exec_benchmarks() {
     exit 1
   fi
 
+  bashunit::main::trap_signals
   bashunit::console_header::print_version_with_env "$filter" "${bench_files[@]}"
 
+  bashunit::runner::load_translated_errors
   bashunit::runner::load_bench_files "$filter" "${bench_files[@]}"
 
-  # A path that does not exist survives find_files_recursive and
-  # helper::load_bench_files, and is dropped silently by the `[ -f ]` guard
-  # inside the loop -- so the count above is non-zero and the "at least one
-  # file path" check never fires. The run then printed a header and exited 0,
-  # green having measured nothing, which on a benchmark job is invisible
-  # because the whole output is numbers (#1199). Same for a file that holds no
-  # bench_ function. `test` reports "No tests found" and exits 1; match it.
-  if [ "${#_BASHUNIT_BENCH_NAMES[@]}" -eq 0 ]; then
+  # Missing paths and files without bench_ functions must fail as empty runs,
+  # matching test, instead of reporting success without measurements.
+  if [ "${#_BASHUNIT_BENCH_NAMES[@]}" -eq 0 ] && [ "$_BASHUNIT_TESTS_SKIPPED" -eq 0 ]; then
     printf "\n%s%s%s\n" "$_BASHUNIT_COLOR_RETURN_ERROR" " No benchmarks found " \
       "$_BASHUNIT_COLOR_DEFAULT"
     exit 1
@@ -400,6 +459,14 @@ function bashunit::main::cleanup() {
   local signal="${1:-INT}"
   # Reset handled signals before user teardown so a second signal can interrupt it.
   trap - INT TERM HUP
+  set +e
+  if bashunit::runner::defer_until_file_teardown_ends "bashunit::main::cleanup $signal"; then
+    return 0
+  fi
+  # In a file hook, this runs with its redirects and with an ERR trap that would
+  # return from here before the exit below.
+  bashunit::env::recover_from_file_code || true
+  bashunit::env::leave_file_code
   if [ "$signal" = INT ]; then
     printf "%sCaught Ctrl-C, killing all child processes...%s\n" \
       "${_BASHUNIT_COLOR_SKIPPED}" "${_BASHUNIT_COLOR_DEFAULT}"
@@ -407,21 +474,25 @@ function bashunit::main::cleanup() {
     printf "%sCaught SIG%s, killing all child processes...%s\n" \
       "${_BASHUNIT_COLOR_SKIPPED}" "$signal" "${_BASHUNIT_COLOR_DEFAULT}"
   fi
-  if bashunit::env::ensure_run_output_dir; then
+  # A run that is over has deleted it.
+  if [ -d "$_BASHUNIT_RUN_OUTPUT_DIR" ] && bashunit::env::ensure_run_output_dir; then
     : >"$_BASHUNIT_RUN_OUTPUT_DIR/interrupted"
   fi
+  # The tests first, so that their tear_down runs before the one of the file, as in a normal
+  # run. Before the temp-file sweep, so a hook reading a bashunit::temp_file still finds it.
   bashunit::runner::stop_active_test
-  # Kill all child processes of this script
-  pkill -P $$
-  wait || true
-  # After the kill, so the per-test tear_down that the test subshell's EXIT trap
-  # runs comes first, as it does in a normal run. Before the temp-file sweep, so
-  # a hook reading a bashunit::temp_file still finds it (#1323).
-  bashunit::runner::run_pending_file_teardown || true
+  bashunit::runner::stop_file_workers
+  bashunit::runner::run_interrupted_file_teardown
+  # What is left of the child processes of this script, also what ignores the signal
+  bashunit::runner::stop_test_processes tree "$(jobs -pr)"
+  bashunit::dependencies::run pkill -P $$
+  bashunit::runner::wait_for_jobs_in_handler
   bashunit::cleanup_script_temp_files
   if bashunit::parallel::is_enabled; then
     bashunit::parallel::cleanup
   fi
   bashunit::env::cleanup_run_output_dir
+  # `bashunit watch` goes on after any other code.
+  [ "${_BASHUNIT_WATCH_CALLER:-}" != "$PPID" ] || exit 130
   exit 1
 }

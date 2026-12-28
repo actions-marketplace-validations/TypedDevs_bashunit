@@ -6,8 +6,11 @@
 # drops trailing newlines) without the two forks. Result in _snapshot_normalized.
 function bashunit::snapshot::normalize_actual() {
   local normalized="${1//$'\r'/}"
-  while [ "${normalized%$'\n'}" != "$normalized" ]; do
-    normalized="${normalized%$'\n'}"
+  while :; do
+    case "$normalized" in
+    *$'\n') normalized="${normalized%$'\n'}" ;;
+    *) break ;;
+    esac
   done
   _snapshot_normalized=$normalized
 }
@@ -44,7 +47,7 @@ function assert_match_snapshot_ignore_colors() {
   # snapshots stay byte-compatible.
   local stripped=$1
   case "$stripped" in
-  *$'\e'*) stripped=$(printf '%s' "$stripped" | sed 's/\x1B\[[0-9;]*[mK]//g') ;;
+  *$'\e'*) stripped=$(builtin printf '%s' "$stripped" | bashunit::str::edit_bytes $'s/\x1b\\[[0-9;]*[mK]//g') ;;
   esac
   local _snapshot_normalized
   bashunit::snapshot::normalize_actual "$stripped"
@@ -63,7 +66,7 @@ function assert_match_named_snapshot_ignore_colors() {
   # ANSI sequences ending in m/K are stripped, and only when ESC is present.
   local stripped=$2
   case "$stripped" in
-  *$'\e'*) stripped=$(printf '%s' "$stripped" | sed 's/\x1B\[[0-9;]*[mK]//g') ;;
+  *$'\e'*) stripped=$(builtin printf '%s' "$stripped" | bashunit::str::edit_bytes $'s/\x1b\\[[0-9;]*[mK]//g') ;;
   esac
   local _snapshot_normalized
   bashunit::snapshot::normalize_actual "$stripped"
@@ -94,7 +97,7 @@ _BASHUNIT_SNAPSHOT_UNUSED_COUNT_OUT=0
 
 # Collects the snapshot files under $@ that no test resolved this run into
 # _BASHUNIT_SNAPSHOT_UNUSED_OUT (one path per line) and their count into
-# _BASHUNIT_SNAPSHOT_UNUSED_COUNT_OUT.
+# _BASHUNIT_SNAPSHOT_UNUSED_COUNT_OUT. Returns 1 when no search scope exists.
 #
 # Shared by --snapshot-report-unused and --snapshot-prune so the list one prints
 # is exactly the list the other deletes; two implementations of "unused" is how
@@ -113,19 +116,14 @@ function bashunit::snapshot::collect_unused() {
     fi
   done
   if [ "${#search_paths[@]}" -eq 0 ]; then
-    search_paths[0]="."
+    _BASHUNIT_SNAPSHOT_UNUSED_OUT=""
+    _BASHUNIT_SNAPSHOT_UNUSED_COUNT_OUT=0
+    return 1
   fi
 
-  # A snapshot is named "<normalized test file>.<normalized function>.snapshot",
-  # so it can be attributed to the test file that owns it. Only the files this
-  # run discovered are considered: running one file or one directory must not
-  # report every snapshot belonging to the files it did not run.
-  #
-  # That leaves one class no run can ever own: a snapshot whose test file was
-  # deleted or renamed. No run discovers it, so the check below skipped it
-  # forever and neither flag could see the most common kind of dead snapshot
-  # (#1194). Disk decides that case, per snapshots dir, in the loop further
-  # down -- an owner that exists but was not selected is still left alone.
+  # Snapshot names identify their normalized test file and function. Consider
+  # selected files and snapshots whose owners were deleted or renamed. A live
+  # owner outside this selection must keep its snapshots.
   local owners=""
   for path in "$@"; do
     [ -f "$path" ] || continue
@@ -186,7 +184,8 @@ function bashunit::snapshot::collect_unused() {
       unused="$unused  $normalized
 "
     done
-  done < <(find "${search_paths[@]}" -type d -name snapshots 2>/dev/null | sort -u)
+  done < <(bashunit::dependencies::run find "${search_paths[@]}" -type d -name snapshots 2>/dev/null |
+    bashunit::dependencies::run sort -u)
 
   _BASHUNIT_SNAPSHOT_UNUSED_OUT="$unused"
   _BASHUNIT_SNAPSHOT_UNUSED_COUNT_OUT="$total"
@@ -198,7 +197,7 @@ function bashunit::snapshot::collect_unused() {
 # assertion into one that asserts nothing. --snapshot-prune is that cleanup,
 # asked for.
 function bashunit::snapshot::report_unused() {
-  bashunit::snapshot::collect_unused "$@"
+  bashunit::snapshot::collect_unused "$@" || return 0
 
   if [ "$_BASHUNIT_SNAPSHOT_UNUSED_COUNT_OUT" -eq 0 ]; then
     printf "\n%sNo unused snapshots.%s\n" \
@@ -235,7 +234,11 @@ function bashunit::snapshot::prune_unused() {
     return
   fi
 
-  bashunit::snapshot::collect_unused "$@"
+  if ! bashunit::snapshot::collect_unused "$@"; then
+    printf "\n%sNo tests ran, so no snapshots were pruned.%s\n" \
+      "${_BASHUNIT_COLOR_SKIPPED}" "${_BASHUNIT_COLOR_DEFAULT}"
+    return
+  fi
 
   if [ "$_BASHUNIT_SNAPSHOT_UNUSED_COUNT_OUT" -eq 0 ]; then
     printf "\n%sNo unused snapshots.%s\n" \
@@ -259,7 +262,7 @@ function bashunit::snapshot::prune_unused() {
     [ -f "$path" ] || continue
 
     printf "  %s\n" "$path"
-    rm -f "$path"
+    bashunit::dependencies::run rm -f "$path"
   done <<EOF
 $_BASHUNIT_SNAPSHOT_UNUSED_OUT
 EOF
@@ -282,9 +285,14 @@ function bashunit::snapshot::assert() {
     printf '%s\n' "$snapshot_file" >>"${SNAPSHOT_USED_OUTPUT_PATH:-/dev/null}" 2>/dev/null || true
   fi
 
+  bashunit::assert::should_skip && return 0
+
   if [ ! -f "$snapshot_file" ]; then
     if ! bashunit::env::is_snapshot_create_enabled; then
-      bashunit::snapshot::fail_missing "$snapshot_file" "$test_fn"
+      # The path is derived from the names of the file and the function, so a reader
+      # cannot tell otherwise which file to commit.
+      bashunit::assert::fail_with "" "$snapshot_file" \
+        "to exist; record it with a run without" "--no-snapshot-create"
       return
     fi
     bashunit::snapshot::initialize "$snapshot_file" "$actual"
@@ -298,20 +306,6 @@ function bashunit::snapshot::assert() {
   bashunit::snapshot::compare "$actual" "$snapshot_file" "$test_fn"
 }
 
-# Fails because the snapshot has to exist already (--no-snapshot-create). The
-# resolved path goes in the message: it is derived from the test file and
-# function name, so a reader cannot otherwise tell which file to commit.
-function bashunit::snapshot::fail_missing() {
-  local path="$1"
-  local func_name="$2"
-  local label
-  label=$(bashunit::helper::normalize_test_function_name "$func_name")
-
-  bashunit::state::add_assertions_failed
-  bashunit::console_results::print_failed_test "$label" "$path" \
-    "does not exist; record it with a run without" "--no-snapshot-create"
-}
-
 function bashunit::snapshot::match_with_placeholder() {
   local actual="$1"
   local snapshot="$2"
@@ -319,11 +313,11 @@ function bashunit::snapshot::match_with_placeholder() {
   local token="__BASHUNIT_IGNORE__"
 
   local sanitized="${snapshot//$placeholder/$token}"
-  local escaped=$(printf '%s' "$sanitized" | sed -e 's/[.[\\^$*+?{}()|]/\\&/g')
+  local escaped=$(printf '%s' "$sanitized" | bashunit::str::edit_bytes 's/[.[\\^$*+?{}()|]/\\&/g')
   local regex="^${escaped//$token/(.|\\n)*}$"
 
-  if command -v perl >/dev/null 2>&1; then
-    printf '%s' "$actual" | REGEX="$regex" perl -0 -e '
+  if bashunit::dependencies::has_perl; then
+    printf '%s' "$actual" | REGEX="$regex" bashunit::dependencies::run perl -0 -e '
       my $r = $ENV{REGEX};
       my $input = join("", <STDIN>);
       exit($input =~ /$r/s ? 0 : 1);
@@ -338,7 +332,7 @@ function bashunit::snapshot::match_with_placeholder() {
   # the whole value as one record, so the anchors and the placeholder behave as
   # they do under perl.
   if bashunit::dependencies::has_awk; then
-    printf '%s' "$actual" | REGEX="$regex" awk '
+    printf '%s' "$actual" | REGEX="$regex" bashunit::dependencies::run env LC_ALL=C "$AWK" '
       BEGIN { RS = "\001"; re = ENVIRON["REGEX"] }
       { exit !($0 ~ re) }
     ' && return 0 || return 1
@@ -401,7 +395,7 @@ function bashunit::snapshot::resolve_file() {
 function bashunit::snapshot::initialize() {
   local path="$1"
   local content="$2"
-  mkdir -p "$(dirname "$path")"
+  bashunit::dependencies::run mkdir -p "$(bashunit::dependencies::run dirname "$path")"
   printf '%s\n' "$content" >"$path"
   bashunit::state::add_assertions_snapshot
 }
@@ -467,7 +461,10 @@ function bashunit::snapshot::compare() {
   esac
 
   local label=$(bashunit::helper::normalize_test_function_name "$func_name")
+  # Not mark_failed: a bashunit::assert_once would replace the difference by its label.
   bashunit::state::add_assertions_failed
+  bashunit::state::mark_assertion_failed_in_test
+  bashunit::state::leave_compared_values "$snapshot" "$actual"
   bashunit::console_results::print_failed_snapshot_test "$label" "$snapshot_path" "$actual"
   return 1
 }

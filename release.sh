@@ -15,7 +15,7 @@ GITHUB_REPO_PATH="TypedDevs/bashunit"
 GITHUB_REPO_URL="https://github.com/${GITHUB_REPO_PATH}"
 RELEASE_FILES=(
   "bashunit" "install.sh" "action.yml" "package.json" "package-lock.json"
-  "docs/package.json" "docs/package-lock.json" "CHANGELOG.md"
+  "docs/package.json" "docs/package-lock.json" "docs/installation.md" "CHANGELOG.md"
 )
 
 # Helper function for regex matching (Bash 3.0+ compatible)
@@ -247,6 +247,27 @@ function release::preflight::check_changelog_unreleased() {
   return 0
 }
 
+function release::pinned_shfmt_version() {
+  sed -n 's|.*cmd/shfmt@v\([0-9.]*\).*|\1|p' .github/workflows/build.yml | head -1
+}
+
+# npm gets the file that CI builds. With another shfmt, its checksum is not the one of
+# the release.
+function release::preflight::check_shfmt_version() {
+  release::log_verbose "Checking the version of shfmt..."
+  local pinned installed
+  pinned=$(release::pinned_shfmt_version)
+  installed=$(shfmt --version 2>/dev/null) || installed="not installed"
+  if [[ "${installed#v}" != "$pinned" ]]; then
+    release::error_with_suggestion \
+      "shfmt is $installed, but CI builds the file for npm with $pinned" \
+      "Install it: go install mvdan.cc/sh/v3/cmd/shfmt@v$pinned"
+    return 1
+  fi
+  release::log_verbose "shfmt is $pinned, as in CI"
+  return 0
+}
+
 function release::preflight::check_all() {
   local checks_passed=true
   local preflight_checks=(
@@ -257,6 +278,7 @@ function release::preflight::check_all() {
     "release::preflight::check_network"
     "release::preflight::check_required_files"
     "release::preflight::check_changelog_unreleased"
+    "release::preflight::check_shfmt_version"
   )
 
   release::log_info "Running pre-flight checks..."
@@ -405,19 +427,20 @@ function release::sandbox::create() {
   else
     # Fallback: traditional cp + rm for maximum portability
     # Use || true since cp may fail on transient files during parallel execution
-    cp -r . "$SANDBOX_DIR/" 2>/dev/null || true
+    cp -R . "$SANDBOX_DIR/" 2>/dev/null || true
     rm -rf "$SANDBOX_DIR/.git" "$SANDBOX_DIR/.release-state" \
       "$SANDBOX_DIR/node_modules" "$SANDBOX_DIR/.tasks" "$SANDBOX_DIR/tmp"
     release::log_verbose "Copied project files to sandbox (cp)"
   fi
 
   # Neither copy method reports a conclusive exit code (the tar pipe silences
-  # its own stderr, and `cp -r` may trip over transient files), so assert the
+  # its own stderr, and `cp -R` may trip over transient files), so assert the
   # postcondition explicitly. A sandbox rehearsal on an empty directory would
   # otherwise "pass" every step it never actually ran.
   if [ ! -f "$SANDBOX_DIR/bashunit" ]; then
     release::log_error "Failed to copy the project into the sandbox: $SANDBOX_DIR"
     release::log_error "Neither the tar pipe nor the cp fallback produced a usable copy."
+    rmdir "$SANDBOX_DIR" 2>/dev/null || true
     # Default the constant: when release.sh is sourced from a function (the unit
     # tests do), its top-level `declare -r` is function-local and long gone by
     # now — a bare `exit $EXIT_EXECUTION_ERROR` would then exit 0 and turn this
@@ -524,8 +547,6 @@ function release::sandbox::run() {
   # Create and setup sandbox
   release::sandbox::create
   release::sandbox::setup_git
-  release::sandbox::mock_gh
-  release::sandbox::mock_git_push
 
   release::log_info "Starting sandbox release simulation..."
   release::blank_line
@@ -534,6 +555,7 @@ function release::sandbox::run() {
   release::update_bashunit_version "$VERSION"
   release::update_install_version "$VERSION"
   release::update_action_version "$VERSION"
+  release::update_docs_action_tag "$VERSION"
   release::update_package_json_version "$VERSION"
   release::update_changelog "$VERSION" "$CURRENT_VERSION"
 
@@ -543,6 +565,8 @@ function release::sandbox::run() {
   release::blank_line
   release::update_checksum
 
+  release::sandbox::mock_gh
+  release::sandbox::mock_git_push
   release::blank_line
   # Commit changes (confirmations skipped in sandbox)
   release::log_info "Creating release commit..."
@@ -693,6 +717,17 @@ function release::update_action_version() {
     "action.yml default version"
 }
 
+# The docs tell projects to follow the tag of the major version, such as
+# TypedDevs/bashunit@v0. Every line has it at most once.
+function release::update_docs_action_tag() {
+  local tag
+  tag=$(release::major_tag "$1")
+  release::update_file_pattern \
+    "docs/installation.md" "bashunit@v[0-9][0-9]*" "bashunit@$tag" "tag of the GitHub Action"
+  release::update_file_pattern \
+    "docs/installation.md" "\\([ \`]\\)@v[0-9][0-9]*" "\\1@$tag" "text about this tag"
+}
+
 function release::update_package_lock_version() {
   local file=$1
   local new_version=$2
@@ -758,13 +793,15 @@ function release::update_changelog() {
 
 function release::build_project() {
   if [[ "$DRY_RUN" == true ]]; then
-    release::log_dry_run "Would run: ./build.sh bin"
+    release::log_dry_run "Would run: ./build.sh --verify bin"
     return
   fi
 
-  release::log_info "Building project..."
-  ./build.sh bin
-  release::log_success "Build completed"
+  release::log_info "Building and verifying project..."
+  # The release suite compares color snapshots even in a non-interactive shell.
+  NO_COLOR='' BASHUNIT_NO_COLOR=false BASHUNIT_PARALLEL_JOBS="${BASHUNIT_PARALLEL_JOBS:-4}" \
+    ./build.sh --verify bin || return $?
+  release::log_success "Build verified"
 }
 
 function release::get_checksum() {
@@ -780,8 +817,8 @@ function release::get_contributors() {
 
   # Get GitHub handles of commit authors since previous version
   # Uses HEAD since the new version tag doesn't exist yet
-  gh api "/repos/${GITHUB_REPO_PATH}/compare/${prev_version}...HEAD" \
-    --jq '.commits[].author.login' 2>/dev/null | sort -u | grep -v '^$' || true
+  gh api --paginate "/repos/${GITHUB_REPO_PATH}/compare/${prev_version}...HEAD?per_page=100" \
+    --jq '.commits[].author.login // empty' 2>/dev/null | sort -u | grep -v '^$' || true
 }
 
 function release::generate_release_notes() {
@@ -792,6 +829,7 @@ function release::generate_release_notes() {
   # Extract content from the latest version header (first ## [) until the next version header
   # Transform changelog sections to release format with emojis
   awk '/^## \[/{if(found) exit; found=1; next} found' CHANGELOG.md |
+    sed 's/^### Breaking changes$/## ⚠️ Breaking changes/' |
     sed 's/^### Added$/## ✨ Improvements/' |
     sed 's/^### Changed$/## 🛠️ Changes/' |
     sed 's/^### Fixed$/## 🐛 Bug Fixes/' |
@@ -945,7 +983,8 @@ function release::git_commit_and_tag() {
   fi
 
   git add "${RELEASE_FILES[@]}"
-  git commit -m "release: $new_version"
+  # A clean-up of git in the background can still run when update_latest_branch makes a worktree.
+  git -c maintenance.auto=false -c gc.auto=0 commit -m "release: $new_version"
   release::log_success "Created commit"
 
   local major_tag
@@ -969,11 +1008,9 @@ function release::update_latest_branch() {
   local new_version=$1
 
   if [[ "$DRY_RUN" == true ]]; then
-    release::log_dry_run "Would update 'latest' branch:"
-    release::log_dry_run "  git checkout latest"
+    release::log_dry_run "Would update 'latest' branch, in a temporary worktree:"
     release::log_dry_run "  git rebase $new_version"
-    release::log_dry_run "  git push origin latest --force"
-    release::log_dry_run "  git checkout main"
+    release::log_dry_run "  git push origin HEAD:refs/heads/latest --force-with-lease"
     return
   fi
 
@@ -981,16 +1018,35 @@ function release::update_latest_branch() {
     release::log_warning "Skipping 'latest' branch update"
     echo ""
     echo "To update manually, run:"
-    echo -e "  ${BLUE}git checkout latest && git rebase $new_version \\"
-    echo -e "    && git push origin latest --force && git checkout main${NC}"
+    echo -e "  ${BLUE}git fetch --no-auto-gc origin && git worktree add --detach ../latest origin/latest \\"
+    echo -e "    && cd ../latest && git rebase $new_version \\"
+    echo -e "    && git push origin HEAD:refs/heads/latest --force-with-lease${NC}"
     return
   fi
 
   release::log_info "Updating 'latest' branch..."
-  git checkout latest
-  git rebase "$new_version"
-  git push origin latest --force
-  git checkout main
+  # In a worktree of its own, so the branches and files of this clone stay as they are.
+  local folder
+  folder="$(mktemp -d)/latest"
+  # Without the clean-up that fetch starts in the background: it deletes a worktree that is not
+  # complete yet.
+  if ! {
+    git fetch --no-auto-gc origin latest &&
+      git worktree add --quiet --detach "$folder" origin/latest &&
+      git -C "$folder" rebase "$new_version" &&
+      git -C "$folder" push origin HEAD:refs/heads/latest --force-with-lease
+  }; then
+    release::log_error "The branch 'latest' is still the old one, and so are the docs"
+    if [[ -d "$folder" ]]; then
+      release::log_error "Finish the rebase in $folder, then run there:"
+      release::log_error "  git push origin HEAD:refs/heads/latest --force-with-lease"
+      release::log_error "After that: git worktree remove --force $folder"
+    fi
+    # A return would restore the files from before the release.
+    exit "${EXIT_EXECUTION_ERROR:-2}"
+  fi
+  git worktree remove --force "$folder" || true
+  rmdir "${folder%/*}" || true
   release::log_success "Updated 'latest' branch - docs deployment triggered"
 }
 
@@ -1119,6 +1175,9 @@ function release::main() {
 
   release::update_action_version "$VERSION"
   release::state::record_step "update_action_version"
+
+  release::update_docs_action_tag "$VERSION"
+  release::state::record_step "update_docs_action_tag"
 
   release::update_package_json_version "$VERSION"
   release::state::record_step "update_package_json_version"

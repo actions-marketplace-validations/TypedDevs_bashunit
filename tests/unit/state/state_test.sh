@@ -81,7 +81,7 @@ function test_add_and_get_assertions_passed() {
     _BASHUNIT_ASSERTIONS_PASSED=0
 
     bashunit::state::add_assertions_passed
-    bashunit::state::get_assertions_passed
+    echo "$_BASHUNIT_ASSERTIONS_PASSED"
   )
 
   assert_same "1" "$assertions_passed"
@@ -105,7 +105,7 @@ function test_add_and_get_assertions_skipped() {
     _BASHUNIT_ASSERTIONS_FAILED=0
 
     bashunit::state::add_assertions_skipped
-    bashunit::state::get_assertions_skipped
+    echo "$_BASHUNIT_ASSERTIONS_SKIPPED"
   )
 
   assert_same "1" "$assertions_skipped"
@@ -117,7 +117,7 @@ function test_add_and_get_assertions_incomplete() {
     _BASHUNIT_ASSERTIONS_INCOMPLETE=0
 
     bashunit::state::add_assertions_incomplete
-    bashunit::state::get_assertions_incomplete
+    echo "$_BASHUNIT_ASSERTIONS_INCOMPLETE"
   )
 
   assert_same "1" "$assertions_incomplete"
@@ -129,7 +129,7 @@ function test_add_and_get_assertions_snapshot() {
     _BASHUNIT_ASSERTIONS_SNAPSHOT=0
 
     bashunit::state::add_assertions_snapshot
-    bashunit::state::get_assertions_snapshot
+    echo "$_BASHUNIT_ASSERTIONS_SNAPSHOT"
   )
 
   assert_same "1" "$assertions_snapshot"
@@ -142,7 +142,7 @@ function test_add_twice_and_get_assertions_snapshot() {
 
     bashunit::state::add_assertions_snapshot
     bashunit::state::add_assertions_snapshot
-    bashunit::state::get_assertions_snapshot
+    echo "$_BASHUNIT_ASSERTIONS_SNAPSHOT"
   )
 
   assert_same "2" "$assertions_snapshot"
@@ -381,4 +381,25 @@ function test_add_and_get_tests_flaky() {
   )
 
   assert_same "1" "$tests_flaky"
+}
+
+function test_plain_output_puts_every_result_on_its_own_line() {
+  local _BASHUNIT_TEST_OUTPUT=""
+  bashunit::state::add_test_output failed " line1"
+  bashunit::state::add_test_output skipped line2
+  bashunit::state::add_test_output snapshot $'line3\n'
+
+  bashunit::state::plain_output_to_slot "$_BASHUNIT_TEST_OUTPUT"
+
+  assert_same $' line1\nline2\nline3\n' "$_BASHUNIT_STATE_PLAIN_OUTPUT_OUT"
+}
+
+function test_plain_output_keeps_a_text_that_looks_like_a_type() {
+  local _BASHUNIT_TEST_OUTPUT=""
+  bashunit::state::add_test_output failed "got '[failed] job'"
+  bashunit::state::add_test_output skipped "[incomplete] job"
+
+  bashunit::state::plain_output_to_slot "$_BASHUNIT_TEST_OUTPUT"
+
+  assert_same $'got \x27[failed] job\x27\n[incomplete] job' "$_BASHUNIT_STATE_PLAIN_OUTPUT_OUT"
 }

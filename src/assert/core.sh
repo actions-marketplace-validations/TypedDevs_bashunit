@@ -7,7 +7,7 @@ function bashunit::assert::mark_failed() {
   # and leaving the guard clear lets the rest of the composed assertion run.
   if [ "${_BASHUNIT_ASSERT_ONCE_ACTIVE:-0}" -eq 1 ]; then
     if bashunit::assert::once_is_absorbing; then
-      _BASHUNIT_ASSERT_ONCE_FAILED=1
+      bashunit::assert::once_record_failure
       return 0
     fi
   fi
@@ -20,49 +20,54 @@ function bashunit::assert::should_skip() {
   bashunit::env::is_stop_on_assertion_failure_enabled && ((_BASHUNIT_ASSERTION_FAILED_IN_TEST))
 }
 
-# Emits a machine-detectable assertion usage error. The runner strips the
-# prefix and reports the message through the existing Error channel.
-##
-# Emits a machine-detectable assertion usage error for an argument of the wrong
-# *shape*, as opposed to a missing one. Same prefix as usage_error, so the
-# runner strips it and reports through the existing Error channel.
-# Arguments: $1 - assertion name, $2 - the rest of the sentence
-##
-function bashunit::assert::usage_error_detail() {
-  local assertion=$1
-  local detail=$2
+_BASHUNIT_ASSERT_USAGE_MARKED=false
 
-  printf 'bashunit: assertion usage error: %s %s\n' "$assertion" "$detail" >&2
+# Emits a machine-detectable assertion usage error for an argument of the wrong
+# *shape*, as opposed to a missing one. The runner strips the prefix and reports the
+# message through the existing Error channel.
+# Arguments: $1 - assertion name, $2 - the rest of the sentence
+function bashunit::assert::usage_error_detail() {
+  # The first wrong use is what the test reports, so its line wins over an earlier
+  # failure, and a later one changes nothing.
+  if [ "$_BASHUNIT_ASSERT_USAGE_MARKED" = false ]; then
+    _BASHUNIT_ASSERT_USAGE_MARKED=true
+    _BASHUNIT_TEST_FAILURE_LINE=""
+    bashunit::console_results::test_location_to_slot
+  fi
+  # The test may not have ended its last line, and the runner looks for the message
+  # at the start of a line: elsewhere, a text quotes it. What captures the message
+  # gets it as it is.
+  local line_end=""
+  if bashunit::state::prints_to_output 2; then
+    line_end=$'\n'
+  fi
+  printf '%sbashunit: assertion usage error: %s %s\n' "$line_end" "$1" "$2" >&2
 }
 
+# The same for a missing argument.
+# Arguments: $1 - assertion name, $2 - number of arguments that it needs, $3 - their
+#            names, $4 - number of arguments that it got
 function bashunit::assert::usage_error() {
-  local assertion=$1
-  local required=$2
-  local signature=$3
-  local supplied=$4
-
-  printf 'bashunit: assertion usage error: %s expects %s arguments (%s), got %s\n' \
-    "$assertion" "$required" "$signature" "$supplied" >&2
+  bashunit::assert::usage_error_detail "$1" "expects $2 arguments ($3), got $4"
 }
 
 _BASHUNIT_ASSERT_LABEL_OUT=""
 
 # Resolve assertion label into the slot _BASHUNIT_ASSERT_LABEL_OUT with no fork:
 # use custom label if provided, otherwise derive from the test function name.
-#
-# $2 is the frame to fall back to when no test_* function is on the stack. It
-# defaults to 2 (the caller of this function), so any wrapper that adds a frame
-# between the assertion and this call must pass its own depth -- otherwise the
-# fallback reports the wrapper's name instead of the assertion's.
-# Arguments: $1 - custom label (optional), $2 - fallback depth (default 2)
+# Without a test, as in a hook of the file, the label is the assertion.
+# Arguments: $1 - custom label (optional)
 function bashunit::assert::label_to_slot() {
-  local custom_label="${1:-}"
-  local fallback_depth="${2:-2}"
-  if [ -n "$custom_label" ]; then
-    _BASHUNIT_ASSERT_LABEL_OUT=$custom_label
+  if [ -n "${1:-}" ]; then
+    _BASHUNIT_ASSERT_LABEL_OUT=$1
     return
   fi
-  bashunit::helper::find_test_function_name_to_slot "$fallback_depth"
+  bashunit::helper::find_test_function_name_to_slot
+  case "$_BASHUNIT_HELPER_TESTFN_OUT:$_BASHUNIT_HOOK_DEPTH" in
+  test*) ;;
+  # In set_up and tear_down, the test is not on the stack.
+  *:) _BASHUNIT_HELPER_TESTFN_OUT=${_BASHUNIT_TEST_LOCATION_FN:-$_BASHUNIT_HELPER_TESTFN_OUT} ;;
+  esac
   bashunit::helper::normalize_test_function_name_to_slot "$_BASHUNIT_HELPER_TESTFN_OUT"
   _BASHUNIT_ASSERT_LABEL_OUT=$_BASHUNIT_HELPER_NORMALIZED_OUT
 }
@@ -73,21 +78,23 @@ function bashunit::assert::label_to_slot() {
 # label_to_slot + mark_failed + print_failed_test sequence every assertion
 # repeats.
 #
-# The fallback depth is 3, not label_to_slot's default 2, to account for this
-# extra stack frame: when no test_* frame is on the stack the label must still
-# resolve to the *assertion* that called this helper. Guarded by the
-# "labelled with its own name" tests in
-# tests/acceptance/bashunit_hook_failure_test.sh.
-#
-# Arguments: $1 - label override (empty to derive), $2 - expected, $3 - failure
-#            condition message, $4 - actual, $5 - extra key (optional),
-#            $6 - extra value (optional)
+# Arguments: $1 - label override (empty to derive), then those of print_failed_test
+#            after the name
 ##
 function bashunit::assert::fail_with() {
-  bashunit::assert::label_to_slot "${1:-}" 3
+  bashunit::assert::label_to_slot "${1:-}"
   bashunit::assert::mark_failed
-  bashunit::console_results::print_failed_test \
-    "$_BASHUNIT_ASSERT_LABEL_OUT" "${2-}" "${3-}" "${4-}" "${5-}" "${6-}"
+  shift
+  bashunit::console_results::print_failed_test "$_BASHUNIT_ASSERT_LABEL_OUT" "$@"
+  bashunit::assert::status_of_failure
+}
+
+# In a file with errexit, a failed assertion is a command that fails, so it ends the test.
+function bashunit::assert::status_of_failure() {
+  # The metadata of a file is read behind its set_up_before_script.
+  [ -z "$_BASHUNIT_ENV_FILE_CODE" ] ||
+    bashunit::helper::build_provider_map "$_BASHUNIT_ENV_FILE_CODE_FILE" || true
+  [ "$_BASHUNIT_PROVIDER_MAP_ERREXIT" != true ] || ! bashunit::env::is_stop_on_assertion_failure_enabled
 }
 
 _BASHUNIT_ASSERT_JOINED_OUT=""
@@ -95,24 +102,33 @@ _BASHUNIT_ASSERT_JOINED_OUT=""
 # Join positional args into _BASHUNIT_ASSERT_JOINED_OUT with no fork.
 # Output matches $(printf '%s\n' "$@") exactly: newline-joined, trailing
 # newlines stripped (as command substitution strips them).
-# Callers pass their variadic "actual" as "${arr[@]+"${arr[@]}"}": an assertion
-# invoked with no actual value leaves that array empty, and a bare
-# "${arr[@]}" on an empty array is an unbound-variable error under `set -u`
-# (i.e. --strict) on Bash < 4.4. The guard makes an empty actual join to ""
-# on every supported Bash instead of aborting the test only on Bash 3.x.
 function bashunit::assert::join_to_slot() {
   local IFS=$'\n'
   local joined="$*"
-  while [ "$joined" != "${joined%$'\n'}" ]; do
-    joined="${joined%$'\n'}"
+  # Asked with `case`: on Bash 3 the expansion takes seconds for a long text that
+  # does not end with a newline.
+  while :; do
+    case "$joined" in
+    *$'\n') joined="${joined%$'\n'}" ;;
+    *) break ;;
+    esac
   done
   _BASHUNIT_ASSERT_JOINED_OUT=$joined
 }
 
-# Resolve assertion label: use custom label if provided, otherwise derive from test function name
-function bashunit::assert::label() {
-  bashunit::assert::label_to_slot "${1:-}"
-  builtin echo "$_BASHUNIT_ASSERT_LABEL_OUT"
+# The same for a text that is searched. Its newlines at the end stay when the text to find
+# ends with one.
+# Arguments: $1 - the text to find, $2... - the actual values
+function bashunit::assert::join_for_search_to_slot() {
+  local expected=$1
+  shift
+  case "$expected" in
+  *$'\n')
+    local IFS=$'\n'
+    _BASHUNIT_ASSERT_JOINED_OUT="$*"
+    ;;
+  *) bashunit::assert::join_to_slot "$@" ;;
+  esac
 }
 
 function bashunit::fail() {
@@ -120,11 +136,10 @@ function bashunit::fail() {
 
   local message="${1:-${FUNCNAME[1]}}"
 
-  bashunit::helper::find_test_function_name_to_slot
-  bashunit::helper::normalize_test_function_name_to_slot "$_BASHUNIT_HELPER_TESTFN_OUT"
-  local label=$_BASHUNIT_HELPER_NORMALIZED_OUT
+  bashunit::assert::label_to_slot
   bashunit::assert::mark_failed
-  bashunit::console_results::print_failure_message "${label}" "$message"
+  bashunit::console_results::print_failure_message "$_BASHUNIT_ASSERT_LABEL_OUT" "$message"
+  bashunit::assert::status_of_failure
 }
 
 _BASHUNIT_ASSERT_BOOL_EXIT_OUT=0
@@ -155,26 +170,24 @@ function bashunit::assert::_run_bool_subject() {
 }
 
 _BASHUNIT_ASSERT_EXIT_DESC_OUT=""
+_BASHUNIT_ASSERT_EVAL_HINT="(pass the command and its arguments unquoted, or prefix the string with 'eval ')"
 
-##
-# Describes a failing exit code for assert_true / assert_false. 127 and 126 are
-# the two codes the shell reserves for "I could not run this at all", and a bare
-# number tells the reader nothing: the most natural shell idiom,
-# `assert_true "[ -d /tmp ]"`, hits 127 because the argument is run as a command
-# word rather than evaluated, and the failure used to point nowhere near the
-# cause.
-#
-# The wording avoided the literal phrase "command not found" because
-# runner/diagnostics.sh used to classify a test as a runtime error by scanning
-# its output for that exact string, which made every such failure report as both
-# Failed and Error. That constraint is gone -- the classifier now requires a
-# shell diagnostic's source-and-line prefix as well (#992). The phrasing stays
-# as it is because it is already documented and released, not because it must.
-# Arguments: $1 - exit code, $2 - the command as written
-##
+# Explain reserved command-execution failures 126 and 127. A single argument
+# containing whitespace is usually a quoted compound command that needs eval.
+# Arguments are the exit code, command text and argument count.
 function bashunit::assert::_describe_exit_code() {
   case "$1" in
-  127) _BASHUNIT_ASSERT_EXIT_DESC_OUT="unknown command: $2" ;;
+  127)
+    _BASHUNIT_ASSERT_EXIT_DESC_OUT="unknown command: $2"
+    if [ "${3:-0}" -eq 1 ]; then
+      case "$2" in
+      eval\ *) ;;
+      *[[:space:]]*)
+        _BASHUNIT_ASSERT_EXIT_DESC_OUT="$_BASHUNIT_ASSERT_EXIT_DESC_OUT $_BASHUNIT_ASSERT_EVAL_HINT"
+        ;;
+      esac
+    fi
+    ;;
   126) _BASHUNIT_ASSERT_EXIT_DESC_OUT="not executable: $2" ;;
   *) _BASHUNIT_ASSERT_EXIT_DESC_OUT="exit code: $1" ;;
   esac
@@ -209,7 +222,7 @@ function assert_true() {
   actual="$*"
 
   if [ "$exit_code" -ne 0 ]; then
-    bashunit::assert::_describe_exit_code "$exit_code" "$actual"
+    bashunit::assert::_describe_exit_code "$exit_code" "$actual" "$#"
     bashunit::handle_bool_assertion_failure \
       "command or function with zero exit code" "$_BASHUNIT_ASSERT_EXIT_DESC_OUT"
   else
@@ -250,7 +263,7 @@ function assert_false() {
   # nothing, so those are failures here as well as in assert_true.
   case "$exit_code" in
   0 | 126 | 127)
-    bashunit::assert::_describe_exit_code "$exit_code" "$actual"
+    bashunit::assert::_describe_exit_code "$exit_code" "$actual" "$#"
     bashunit::handle_bool_assertion_failure \
       "command or function with non-zero exit code" "$_BASHUNIT_ASSERT_EXIT_DESC_OUT"
     ;;
@@ -287,14 +300,7 @@ function bashunit::run_command_or_eval() {
 }
 
 function bashunit::handle_bool_assertion_failure() {
-  local expected="$1"
-  local got="$2"
-  bashunit::helper::find_test_function_name_to_slot
-  bashunit::helper::normalize_test_function_name_to_slot "$_BASHUNIT_HELPER_TESTFN_OUT"
-  local label=$_BASHUNIT_HELPER_NORMALIZED_OUT
-
-  bashunit::assert::mark_failed
-  bashunit::console_results::print_failed_test "$label" "$expected" "but got " "$got"
+  bashunit::assert::fail_with "" "$1" "but got " "$2"
 }
 
 function assert_same() {
@@ -316,6 +322,15 @@ function assert_same() {
   bashunit::state::add_assertions_passed
 }
 
+# Compares two texts of strip_ansi_to_slot. A long one still has its newlines, for the
+# message, but they do not count.
+function bashunit::assert::_is_equal_text() {
+  [ "$1" != "$2" ] || return 0
+  case "$1$2" in *$'\n'*) ;; *) return 1 ;; esac
+  [ "$(builtin printf '%s' "$1" | bashunit::dependencies::run env LC_ALL=C tr -d '\n')" = \
+    "$(builtin printf '%s' "$2" | bashunit::dependencies::run env LC_ALL=C tr -d '\n')" ]
+}
+
 function assert_equals() {
   bashunit::assert::should_skip && return 0
   if [ "$#" -lt 2 ]; then
@@ -332,8 +347,11 @@ function assert_equals() {
   bashunit::str::strip_ansi_to_slot "$expected"
   local expected_cleaned=$_BASHUNIT_STR_STRIPPED_OUT
 
-  if [ "$expected_cleaned" != "$actual_cleaned" ]; then
-    bashunit::assert::fail_with "${label_override:-}" "${expected_cleaned}" "but got " "${actual_cleaned}"
+  if ! bashunit::assert::_is_equal_text "$expected_cleaned" "$actual_cleaned"; then
+    bashunit::str::strip_ansi_lines_to_slot "$expected"
+    expected_cleaned=$_BASHUNIT_STR_STRIPPED_OUT
+    bashunit::str::strip_ansi_lines_to_slot "$actual"
+    bashunit::assert::fail_with "${label_override:-}" "${expected_cleaned}" "but got " "$_BASHUNIT_STR_STRIPPED_OUT"
     return
   fi
 
@@ -356,7 +374,7 @@ function assert_not_equals() {
   bashunit::str::strip_ansi_to_slot "$expected"
   local expected_cleaned=$_BASHUNIT_STR_STRIPPED_OUT
 
-  if [ "$expected_cleaned" = "$actual_cleaned" ]; then
+  if bashunit::assert::_is_equal_text "$expected_cleaned" "$actual_cleaned"; then
     bashunit::assert::fail_with "${label_override:-}" "${expected_cleaned}" "to not be" "${actual_cleaned}"
     return
   fi
@@ -371,7 +389,7 @@ function assert_empty() {
   local label_override="${2:-}"
 
   if [ "$expected" != "" ]; then
-    bashunit::assert::fail_with "${label_override:-}" "to be empty" "but got " "${expected}"
+    bashunit::assert::fail_with "${label_override:-}" "${expected}" "to be empty"
     return
   fi
 
@@ -385,7 +403,7 @@ function assert_not_empty() {
   local label_override="${2:-}"
 
   if [ "$expected" = "" ]; then
-    bashunit::assert::fail_with "${label_override:-}" "to not be empty" "but got " "${expected}"
+    bashunit::assert::fail_with "${label_override:-}" "${expected}" "to not be empty"
     return
   fi
 
@@ -417,13 +435,11 @@ function assert_contains() {
     bashunit::assert::usage_error "${FUNCNAME[0]}" 2 "expected, actual" "$#"
     return 2
   fi
-  local IFS=$' \t\n'
 
   local expected="$1"
-  local -a actual_arr
-  actual_arr=("${@:2}")
+  shift
   local label_override=""
-  bashunit::assert::join_to_slot "${actual_arr[@]+"${actual_arr[@]}"}"
+  bashunit::assert::join_for_search_to_slot "$expected" "$@"
   local actual=$_BASHUNIT_ASSERT_JOINED_OUT
 
   case "$actual" in
@@ -460,28 +476,10 @@ function assert_contains_ignore_case() {
   local actual="$2"
   local label_override="${3:-}"
 
-  # nocasematch (Bash 3.1+) folds case inside the `case` itself, which costs no
-  # fork at all; the two `tr` pipelines below cost two. Measured on Bash 3.2:
-  # 0.087ms per call versus 12.8ms.
-  #
-  # Only ASCII folding is promised, because only ASCII folding is portable.
-  # Measured on `ÑÜ`:
-  #
-  #   BSD tr (macOS)        folds      -> ñü
-  #   GNU tr (Debian)       does not   -> ÑÜ
-  #   busybox tr            does not   -> ÑÜ
-  #   nocasematch, UTF-8    folds      -> matches
-  #   nocasematch, LC_ALL=C does not   -> no match
-  #
-  # So the two branches disagree on non-ASCII wherever `tr` is not BSD, and the
-  # fast path alone disagrees with itself across locales. The Bash 3.0 job runs
-  # on Debian, so that is CI, not a hypothetical. This comment used to claim the
-  # two agreed on non-ASCII in a UTF-8 locale, and used that to rule out a
-  # pure-bash A-Z fold for the fallback; the claim was wrong (#1351).
-  #
-  # Prior state is saved and restored rather than blindly unset: nocasematch is
-  # a global shell option and a user's test file may already have set it. `shopt
-  # -q` is a builtin, so the save costs nothing.
+  # nocasematch (Bash 3.1+) avoids two tr forks. Only ASCII folding is portable.
+  # BSD tr folds non-ASCII in UTF-8 while GNU and busybox tr do not. nocasematch
+  # also changes with the locale. Bash 3.0 CI uses Debian.
+  # Save and restore nocasematch because a test may have set this global option.
   if bashunit::assert::_supports_nocasematch; then
     local nocase_was_set=1
     shopt -q nocasematch || nocase_was_set=0
@@ -508,8 +506,8 @@ function assert_contains_ignore_case() {
   # practice on GNU and busybox tr; see the note above.
   local expected_lower
   local actual_lower
-  expected_lower=$(printf '%s' "$expected" | tr '[:upper:]' '[:lower:]')
-  actual_lower=$(printf '%s' "$actual" | tr '[:upper:]' '[:lower:]')
+  expected_lower=$(builtin printf '%s' "$expected" | bashunit::dependencies::run tr '[:upper:]' '[:lower:]')
+  actual_lower=$(builtin printf '%s' "$actual" | bashunit::dependencies::run tr '[:upper:]' '[:lower:]')
 
   case "$actual_lower" in
   *"$expected_lower"*) ;;
@@ -529,12 +527,10 @@ function assert_not_contains() {
     bashunit::assert::usage_error "${FUNCNAME[0]}" 2 "expected, actual" "$#"
     return 2
   fi
-  local IFS=$' \t\n'
 
   local expected="$1"
-  local -a actual_arr
-  actual_arr=("${@:2}")
-  bashunit::assert::join_to_slot "${actual_arr[@]+"${actual_arr[@]}"}"
+  shift
+  bashunit::assert::join_for_search_to_slot "$expected" "$@"
   local actual=$_BASHUNIT_ASSERT_JOINED_OUT
 
   case "$actual" in
@@ -547,18 +543,85 @@ function assert_not_contains() {
   bashunit::state::add_assertions_passed
 }
 
+_BASHUNIT_ASSERT_PATTERN_OUT=""
+
+# For grep, each line of a pattern is one of its own, and one of them would be enough. So
+# this writes a pattern into the slot for a text that has \v in front of each line and at
+# the end: one that is a space for a pattern too. An anchor at the start or the end of a
+# line becomes that character.
+# Arguments: $1 - a pattern with several lines
+function bashunit::assert::_join_pattern_to_slot() {
+  local rest=$1 joined="" line
+  case "$rest" in ^*) joined=$'\v' rest=${rest#^} ;; esac
+  while :; do
+    case "$rest" in *$'\n'*) ;; *) break ;; esac
+    line=${rest%%$'\n'*}
+    rest=${rest#*$'\n'}
+    rest=${rest#^}
+    if bashunit::assert::_ends_with_anchor "$line"; then line=${line%\$}; fi
+    joined="$joined$line"$'\v'
+  done
+  if bashunit::assert::_ends_with_anchor "$rest"; then rest=${rest%\$}$'\v'; fi
+  _BASHUNIT_ASSERT_PATTERN_OUT=$joined$rest
+}
+
+# An odd number of backslashes makes the dollar sign a character of the text.
+function bashunit::assert::_ends_with_anchor() {
+  case "$1" in *\$) ;; *) return 1 ;; esac
+  local backslashes=${1%\$}
+  backslashes=${backslashes##*[!\\]}
+  [ $((${#backslashes} % 2)) -eq 0 ]
+}
+
 _BASHUNIT_ASSERT_GREP_COUNT_OUT=0
 
+# In a language with UTF-8, some greps find nothing in a line with another byte. Writes a
+# text without such bytes into _BASHUNIT_REPORTS_VALID_TEXT_OUT, or returns 1 when the text
+# has none.
+function bashunit::assert::_replace_other_bytes() {
+  # Alpine uses UTF-8 when none of them is set.
+  case "${LC_ALL:-${LC_CTYPE:-${LANG:-}}}" in C | POSIX) return 1 ;; esac
+  bashunit::reports::valid_text_to_slot "$1"
+  [ "$_BASHUNIT_REPORTS_VALID_TEXT_OUT" != "$1" ]
+}
+
+# Counts the lines of a text that match a pattern. Returns 1 when the pattern is wrong.
+# Arguments: $1 - the pattern, $2 - the text
 function bashunit::assert::_grep_count_to_slot() {
+  bashunit::assert::_grep_text_to_slot "$1" "$2" || return 1
+  if [ "$_BASHUNIT_ASSERT_GREP_COUNT_OUT" -eq 0 ] && bashunit::assert::_replace_other_bytes "$2"; then
+    bashunit::assert::_grep_text_to_slot "$1" "$_BASHUNIT_REPORTS_VALID_TEXT_OUT"
+  fi
+}
+
+function bashunit::assert::_grep_text_to_slot() {
   _BASHUNIT_ASSERT_GREP_COUNT_OUT=0
   local count rc=0
-  count=$({ printf '%s' "$2" | "$GREP" -cE -e "$1"; } 2>/dev/null) || rc=$?
+  case "$1" in *$'\n'*)
+    bashunit::assert::_join_pattern_to_slot "$1"
+    count=$({
+      { printf '\n%s\n' "$2" | bashunit::dependencies::run tr '\n' '\v' && echo; } |
+        "$GREP" -cE -e "$_BASHUNIT_ASSERT_PATTERN_OUT"
+    } 2>/dev/null) || rc=$?
+    _BASHUNIT_ASSERT_GREP_COUNT_OUT=${count:-0}
+    [ "$rc" -le 1 ]
+    return
+    ;;
+  esac
+
+  # An empty value gives grep no line at all, so nothing could ever match it,
+  # not even `^$`. One empty line lets the pattern decide.
+  if [ -z "$2" ]; then
+    count=$({ printf '\n' | "$GREP" -cE -e "$1"; } 2>/dev/null) || rc=$?
+  else
+    count=$({ printf '%s' "$2" | "$GREP" -cE -e "$1"; } 2>/dev/null) || rc=$?
+  fi
   [ "$rc" -le 1 ] || return 1
 
   if [ "${count:-0}" -eq 0 ]; then
     # Retry with newlines collapsed for cross-line patterns.
     rc=0
-    count=$({ printf '%s' "$2" | tr '\n' ' ' | "$GREP" -cE -e "$1"; } 2>/dev/null) || rc=$?
+    count=$({ printf '%s' "$2" | bashunit::dependencies::run tr '\n' ' ' | "$GREP" -cE -e "$1"; } 2>/dev/null) || rc=$?
     [ "$rc" -le 1 ] || return 1
   fi
   _BASHUNIT_ASSERT_GREP_COUNT_OUT=${count:-0}
@@ -570,12 +633,10 @@ function assert_matches() {
     bashunit::assert::usage_error "${FUNCNAME[0]}" 2 "pattern, actual" "$#"
     return 2
   fi
-  local IFS=$' \t\n'
 
   local expected="$1"
-  local -a actual_arr
-  actual_arr=("${@:2}")
-  bashunit::assert::join_to_slot "${actual_arr[@]+"${actual_arr[@]}"}"
+  shift
+  bashunit::assert::join_to_slot "$@"
   local actual=$_BASHUNIT_ASSERT_JOINED_OUT
 
   if ! bashunit::assert::_grep_count_to_slot "$expected" "$actual" ||
@@ -594,12 +655,10 @@ function assert_not_matches() {
     bashunit::assert::usage_error "${FUNCNAME[0]}" 2 "pattern, actual" "$#"
     return 2
   fi
-  local IFS=$' \t\n'
 
   local expected="$1"
-  local -a actual_arr
-  actual_arr=("${@:2}")
-  bashunit::assert::join_to_slot "${actual_arr[@]+"${actual_arr[@]}"}"
+  shift
+  bashunit::assert::join_to_slot "$@"
   local actual=$_BASHUNIT_ASSERT_JOINED_OUT
 
   if ! bashunit::assert::_grep_count_to_slot "$expected" "$actual" ||
@@ -681,34 +740,28 @@ function assert_exec() {
     esac
   done
 
-  local stdout_file stderr_file
-  stdout_file=$("$MKTEMP")
-  stderr_file=$("$MKTEMP")
+  # The end of the run deletes them too, when the command never ends.
+  local stdout_file stderr_file stdin_file
+  if ! stdout_file="$("$MKTEMP" "$_BASHUNIT_RUN_OUTPUT_DIR/exec.XXXXXXXX")"; then
+    bashunit::assert::fail_with "" "${cmd}" "to run, but there is no file for its output"
+    return
+  fi
+  stderr_file="$stdout_file.stderr" stdin_file="$stdout_file.stdin"
 
+  # With ||, so that set -e cannot stop the assertion before it checks the status.
+  local exit_code=0
   if $check_stdin; then
-    local stdin_file
-    stdin_file=$("$MKTEMP")
-    printf '%s' "$stdin_input" >"$stdin_file"
-    # `|| exit_code=$?`, and the local declared first: under --strict the runner
-    # enables set -e, so a command that exits non-zero would abort the test
-    # function on the eval and never reach the next line -- the one assertion
-    # whose job is checking an exit code could not check a failing one (#1207).
-    # Declaring and assigning together would also mask the status behind
-    # `local`'s own.
-    local exit_code=0
-    eval "$cmd" <"$stdin_file" >"$stdout_file" 2>"$stderr_file" || exit_code=$?
-    rm -f "$stdin_file"
+    builtin printf '%s' "$stdin_input" >"$stdin_file"
+    eval "$cmd" <"$stdin_file" >|"$stdout_file" 2>"$stderr_file" || exit_code=$?
   else
-    local exit_code=0
-    eval "$cmd" >"$stdout_file" 2>"$stderr_file" || exit_code=$?
+    eval "$cmd" >|"$stdout_file" 2>"$stderr_file" || exit_code=$?
   fi
 
-  local stdout
-  stdout=$(cat "$stdout_file")
-  local stderr
-  stderr=$(cat "$stderr_file")
+  local stdout stderr
+  stdout=$(<"$stdout_file")
+  stderr=$(<"$stderr_file")
 
-  rm -f "$stdout_file" "$stderr_file"
+  bashunit::dependencies::run rm -f "$stdout_file" "$stderr_file" "$stdin_file"
 
   local expected_desc="exit: $expected_exit"
   local actual_desc="exit: $exit_code"
@@ -819,7 +872,7 @@ function assert_unsuccessful_code() {
 
   # Negated pass condition: see assert_exit_code.
   if ! [ "$actual_exit_code" -ne 0 ]; then
-    bashunit::assert::fail_with "${label_override:-}" "${actual_exit_code}" "to be non-zero" "but was 0"
+    bashunit::assert::fail_with "${label_override:-}" "${actual_exit_code}" "to be non-zero"
     return
   fi
 
@@ -862,7 +915,7 @@ function assert_command_available() {
 
   if ! bashunit::is_command_available "$command"; then
     bashunit::assert::fail_with "${label_override:-}" \
-      "${command}" "to be available but was" "not found"
+      "${command}" "to be available, but it was not found"
     return
   fi
 
@@ -893,12 +946,10 @@ function assert_string_starts_with() {
     bashunit::assert::usage_error "${FUNCNAME[0]}" 2 "expected, actual" "$#"
     return 2
   fi
-  local IFS=$' \t\n'
 
   local expected="$1"
-  local -a actual_arr
-  actual_arr=("${@:2}")
-  bashunit::assert::join_to_slot "${actual_arr[@]+"${actual_arr[@]}"}"
+  shift
+  bashunit::assert::join_for_search_to_slot "$expected" "$@"
   local actual=$_BASHUNIT_ASSERT_JOINED_OUT
 
   case "$actual" in
@@ -919,12 +970,10 @@ function assert_string_not_starts_with() {
     bashunit::assert::usage_error "${FUNCNAME[0]}" 2 "expected, actual" "$#"
     return 2
   fi
-  local IFS=$' \t\n'
 
   local expected="$1"
-  local -a actual_arr
-  actual_arr=("${@:2}")
-  bashunit::assert::join_to_slot "${actual_arr[@]+"${actual_arr[@]}"}"
+  shift
+  bashunit::assert::join_for_search_to_slot "$expected" "$@"
   local actual=$_BASHUNIT_ASSERT_JOINED_OUT
 
   case "$actual" in
@@ -944,12 +993,10 @@ function assert_string_ends_with() {
     bashunit::assert::usage_error "${FUNCNAME[0]}" 2 "expected, actual" "$#"
     return 2
   fi
-  local IFS=$' \t\n'
 
   local expected="$1"
-  local -a actual_arr
-  actual_arr=("${@:2}")
-  bashunit::assert::join_to_slot "${actual_arr[@]+"${actual_arr[@]}"}"
+  shift
+  bashunit::assert::join_for_search_to_slot "$expected" "$@"
   local actual=$_BASHUNIT_ASSERT_JOINED_OUT
 
   case "$actual" in
@@ -970,12 +1017,10 @@ function assert_string_not_ends_with() {
     bashunit::assert::usage_error "${FUNCNAME[0]}" 2 "expected, actual" "$#"
     return 2
   fi
-  local IFS=$' \t\n'
 
   local expected="$1"
-  local -a actual_arr
-  actual_arr=("${@:2}")
-  bashunit::assert::join_to_slot "${actual_arr[@]+"${actual_arr[@]}"}"
+  shift
+  bashunit::assert::join_for_search_to_slot "$expected" "$@"
   local actual=$_BASHUNIT_ASSERT_JOINED_OUT
 
   case "$actual" in
@@ -986,6 +1031,65 @@ function assert_string_not_ends_with() {
   esac
 
   bashunit::state::add_assertions_passed
+}
+
+##
+# Validates the two operands of a numeric comparison.
+# Arguments: $1 - assertion name, $2 - expected, $3 - actual
+# Returns: 0 when both are numbers, 1 after emitting a usage error otherwise
+##
+function bashunit::assert::_validate_compare_args() {
+  if ! bashunit::assert::_is_numeric "$2" || ! bashunit::assert::_is_numeric "$3"; then
+    bashunit::assert::usage_error_detail "$1" \
+      "expects numeric expected and actual values, got '$2', '$3'"
+    return 1
+  fi
+}
+
+_BASHUNIT_ASSERT_TRIMMED_OUT=""
+
+##
+# Strips surrounding whitespace, which `[ -lt ]` always accepted: macOS `wc -l`
+# pads its count with spaces.
+##
+function bashunit::assert::_trim_to_slot() {
+  local value=$1
+  value="${value#"${value%%[![:space:]]*}"}"
+  _BASHUNIT_ASSERT_TRIMMED_OUT="${value%"${value##*[![:space:]]}"}"
+}
+
+##
+# The slow path of the four ordering assertions, for operands `[` rejected:
+# decimals, integers wider than 64 bits, and invalid input. Trims surrounding
+# whitespace first, since `[` accepts the padded output of macOS `wc -l`.
+# Arguments: $1 - assertion name, $2 - expected, $3 - actual, $4 - lt|le|gt|ge
+#            (how actual must compare to expected)
+# Returns: 0 when the assertion holds, 1 when it does not, 2 on a usage error
+##
+function bashunit::assert::_check_order() {
+  bashunit::assert::_trim_to_slot "$2"
+  local expected=$_BASHUNIT_ASSERT_TRIMMED_OUT
+  bashunit::assert::_trim_to_slot "$3"
+  local actual=$_BASHUNIT_ASSERT_TRIMMED_OUT
+  bashunit::assert::_validate_compare_args "$1" "$expected" "$actual" || return 2
+
+  local holds=0
+  case "$4" in
+  lt) [ "$actual" -lt "$expected" ] ;;
+  le) [ "$actual" -le "$expected" ] ;;
+  gt) [ "$actual" -gt "$expected" ] ;;
+  ge) [ "$actual" -ge "$expected" ] ;;
+  esac 2>/dev/null || holds=$?
+  if [ "$holds" -lt 2 ]; then
+    return "$holds"
+  fi
+
+  case "$4" in
+  lt) ! bashunit::math::is_le "$expected" "$actual" ;;
+  le) bashunit::math::is_le "$actual" "$expected" ;;
+  gt) ! bashunit::math::is_le "$actual" "$expected" ;;
+  ge) bashunit::math::is_le "$expected" "$actual" ;;
+  esac
 }
 
 function assert_less_than() {
@@ -999,7 +1103,21 @@ function assert_less_than() {
   local actual="$2"
   local label_override="${3:-}"
 
-  if ! [ "$actual" -lt "$expected" ]; then
+  # Short unsigned integers, nearly every call, go straight to `[`; every
+  # extra command or redirect here is paid on each assertion. The rest (signs,
+  # decimals, padding, 19+ digits, invalid input) takes the helper.
+  local holds=0
+  case "$expected:$actual" in
+  :* | *: | *[!0-9:]* | *:*:* | ????????????????????*)
+    bashunit::assert::_check_order assert_less_than "$expected" "$actual" lt || holds=$?
+    if [ "$holds" -eq 2 ]; then
+      return 2
+    fi
+    ;;
+  *) [ "$actual" -lt "$expected" ] || holds=1 ;;
+  esac
+
+  if [ "$holds" -ne 0 ]; then
     bashunit::assert::fail_with "${label_override:-}" "${actual}" "to be less than" "${expected}"
     return
   fi
@@ -1018,8 +1136,22 @@ function assert_less_or_equal_than() {
   local actual="$2"
   local label_override="${3:-}"
 
-  if ! [ "$actual" -le "$expected" ]; then
-    bashunit::assert::fail_with "${label_override:-}" "${actual}" "to be less or equal than" "${expected}"
+  # Short unsigned integers, nearly every call, go straight to `[`; every
+  # extra command or redirect here is paid on each assertion. The rest (signs,
+  # decimals, padding, 19+ digits, invalid input) takes the helper.
+  local holds=0
+  case "$expected:$actual" in
+  :* | *: | *[!0-9:]* | *:*:* | ????????????????????*)
+    bashunit::assert::_check_order assert_less_or_equal_than "$expected" "$actual" le || holds=$?
+    if [ "$holds" -eq 2 ]; then
+      return 2
+    fi
+    ;;
+  *) [ "$actual" -le "$expected" ] || holds=1 ;;
+  esac
+
+  if [ "$holds" -ne 0 ]; then
+    bashunit::assert::fail_with "${label_override:-}" "${actual}" "to be less than or equal to" "${expected}"
     return
   fi
 
@@ -1037,7 +1169,21 @@ function assert_greater_than() {
   local actual="$2"
   local label_override="${3:-}"
 
-  if ! [ "$actual" -gt "$expected" ]; then
+  # Short unsigned integers, nearly every call, go straight to `[`; every
+  # extra command or redirect here is paid on each assertion. The rest (signs,
+  # decimals, padding, 19+ digits, invalid input) takes the helper.
+  local holds=0
+  case "$expected:$actual" in
+  :* | *: | *[!0-9:]* | *:*:* | ????????????????????*)
+    bashunit::assert::_check_order assert_greater_than "$expected" "$actual" gt || holds=$?
+    if [ "$holds" -eq 2 ]; then
+      return 2
+    fi
+    ;;
+  *) [ "$actual" -gt "$expected" ] || holds=1 ;;
+  esac
+
+  if [ "$holds" -ne 0 ]; then
     bashunit::assert::fail_with "${label_override:-}" "${actual}" "to be greater than" "${expected}"
     return
   fi
@@ -1056,8 +1202,22 @@ function assert_greater_or_equal_than() {
   local actual="$2"
   local label_override="${3:-}"
 
-  if ! [ "$actual" -ge "$expected" ]; then
-    bashunit::assert::fail_with "${label_override:-}" "${actual}" "to be greater or equal than" "${expected}"
+  # Short unsigned integers, nearly every call, go straight to `[`; every
+  # extra command or redirect here is paid on each assertion. The rest (signs,
+  # decimals, padding, 19+ digits, invalid input) takes the helper.
+  local holds=0
+  case "$expected:$actual" in
+  :* | *: | *[!0-9:]* | *:*:* | ????????????????????*)
+    bashunit::assert::_check_order assert_greater_or_equal_than "$expected" "$actual" ge || holds=$?
+    if [ "$holds" -eq 2 ]; then
+      return 2
+    fi
+    ;;
+  *) [ "$actual" -ge "$expected" ] || holds=1 ;;
+  esac
+
+  if [ "$holds" -ne 0 ]; then
+    bashunit::assert::fail_with "${label_override:-}" "${actual}" "to be greater than or equal to" "${expected}"
     return
   fi
 
@@ -1182,7 +1342,7 @@ function bashunit::assert::_validate_range_args() {
 
 ##
 # Asserts the actual value is within +/- delta of the expected value:
-# |actual - expected| <= delta. Supports floats via bashunit::math::calculate.
+# |actual - expected| <= delta, also for decimals.
 # Arguments: $1 - expected, $2 - actual, $3 - delta
 ##
 function assert_within_delta() {
@@ -1200,73 +1360,40 @@ function assert_within_delta() {
     ! bashunit::assert::_is_numeric "$actual" ||
     ! bashunit::assert::_is_numeric "$delta"; then
     bashunit::assert::fail_with "" "${expected} ${actual} ${delta}" \
-      "to all be numeric" "but got a non-numeric value"
+      "to all be numeric"
     return
   fi
 
-  # A leading `+` is valid to _is_numeric but not to bc, which returns an empty
-  # string for `+5 - 5` and made the comparison below fail. Stripped once here so
-  # both the fixed-point path and the bc/awk fallback see a plain number.
-  expected=${expected#+}
-  actual=${actual#+}
-  delta=${delta#+}
-
-  # Fork-free path: bring all three operands to one decimal scale, then compare
-  # as integers. The bc/awk chain below costs a subshell plus a process, twice,
-  # on a per-assertion path. bc also cannot parse a leading `+`, which
-  # _is_numeric accepts, so `assert_within_delta +5 5 1` used to fail with an
-  # empty comparison result rather than pass.
-  local scale expected_places actual_places delta_places
-  bashunit::math::decimals_to_slot "$expected"
-  expected_places=$_BASHUNIT_MATH_DECIMALS_OUT
-  bashunit::math::decimals_to_slot "$actual"
-  actual_places=$_BASHUNIT_MATH_DECIMALS_OUT
-  bashunit::math::decimals_to_slot "$delta"
-  delta_places=$_BASHUNIT_MATH_DECIMALS_OUT
-  scale=$expected_places
-  if [ "$actual_places" -gt "$scale" ]; then
-    scale=$actual_places
-  fi
-  if [ "$delta_places" -gt "$scale" ]; then
-    scale=$delta_places
-  fi
-
-  local padded_expected padded_actual padded_delta
-  bashunit::math::pad_to_slot "$expected" "$scale"
-  padded_expected=$_BASHUNIT_MATH_PADDED_OUT
-  bashunit::math::pad_to_slot "$actual" "$scale"
-  padded_actual=$_BASHUNIT_MATH_PADDED_OUT
-  bashunit::math::pad_to_slot "$delta" "$scale"
-  padded_delta=$_BASHUNIT_MATH_PADDED_OUT
-
-  if bashunit::math::scale_pair_to_slots "$padded_expected" "$padded_actual"; then
-    local scaled_diff=$((_BASHUNIT_MATH_SCALED_L_OUT - _BASHUNIT_MATH_SCALED_R_OUT))
-    if [ "$scaled_diff" -lt 0 ]; then
-      scaled_diff=$((-scaled_diff))
-    fi
-    if bashunit::math::scale_pair_to_slots "$padded_delta" "$padded_expected"; then
-      if [ "$scaled_diff" -gt "$_BASHUNIT_MATH_SCALED_L_OUT" ]; then
-        bashunit::assert::fail_with "" "${actual}" "to be within ${delta} of" "${expected}"
-        return
-      fi
-
-      bashunit::state::add_assertions_passed
-      return
-    fi
-  fi
-
-  local diff
-  diff="$(bashunit::math::calculate "$expected - $actual")"
-  case "$diff" in
-  -*) diff="${diff#-}" ;;
-  esac
-
-  if [ "$(bashunit::math::calculate "$diff <= $delta")" != "1" ]; then
+  if ! bashunit::math::is_within "$expected" "$actual" "$delta"; then
     bashunit::assert::fail_with "" "${actual}" "to be within ${delta} of" "${expected}"
     return
   fi
 
   bashunit::state::add_assertions_passed
+}
+
+_BASHUNIT_ASSERT_LINE_COUNT_OUT=0
+
+# Counts each line, plus each literal "\n" (backslash-n) escape in it, which counts
+# as an extra line break. Not in the assertion, where a mocked `read` would answer.
+function bashunit::assert::_count_lines_to_slot() {
+  [ "$_BASHUNIT_BASH_READ_JOINS_LINES" = false ] || local LC_ALL=C
+  local line count=0
+  while IFS= read -r line; do
+    count=$((count + 1))
+    while :; do
+      case "$line" in
+      *\\n*)
+        line="${line#*\\n}"
+        count=$((count + 1))
+        ;;
+      *) break ;;
+      esac
+    done
+  done <<EOF
+$1
+EOF
+  _BASHUNIT_ASSERT_LINE_COUNT_OUT=$count
 }
 
 function assert_line_count() {
@@ -1277,35 +1404,33 @@ function assert_line_count() {
   fi
   local IFS=$' \t\n'
 
-  local expected="$1"
+  bashunit::assert::_trim_to_slot "$1"
+  local expected=$_BASHUNIT_ASSERT_TRIMMED_OUT
+  case "$expected" in
+  '' | *[!0-9]*)
+    bashunit::assert::usage_error_detail "${FUNCNAME[0]}" \
+      "expects a whole number for the expected count, got '$1'"
+    return 2
+    ;;
+  esac
+  while [ "${#expected}" -gt 1 ]; do
+    case "$expected" in 0*) expected=${expected#0} ;; *) break ;; esac
+  done
   local -a input_arr
   input_arr=("${@:2}")
   local label_override=""
   local input_str
-  input_str=$(printf '%s\n' ${input_arr+"${input_arr[@]}"})
+  input_str=$(builtin printf '%s\n' ${input_arr+"${input_arr[@]}"})
 
-  if [ -z "$input_str" ]; then
-    local actual=0
-  else
-    # Count lines without forking: one line plus each real newline, plus each
-    # literal "\n" (backslash-n) escape, which counts as an extra line break.
-    local actual=1
-    local _rest="$input_str"
-    while [ "$_rest" != "${_rest#*$'\n'}" ]; do
-      _rest="${_rest#*$'\n'}"
-      actual=$((actual + 1))
-    done
-    _rest="$input_str"
-    while [ "$_rest" != "${_rest#*\\n}" ]; do
-      _rest="${_rest#*\\n}"
-      actual=$((actual + 1))
-    done
+  local actual=0
+  if [ -n "$input_str" ]; then
+    bashunit::assert::_count_lines_to_slot "$input_str"
+    actual=$_BASHUNIT_ASSERT_LINE_COUNT_OUT
   fi
 
   if [ "$expected" != "$actual" ]; then
     bashunit::assert::fail_with "${label_override:-}" "${input_str}" \
-      "to contain number of lines equal to" "${expected}" \
-      "but found" "${actual}"
+      "to have a line count of ${expected}, but it has ${actual}"
     return
   fi
 
@@ -1354,6 +1479,23 @@ function bashunit::format_to_regex() {
   printf '%s' "^${regex}$"
 }
 
+# Whether a text matches a format as a whole. grep compares line by line, so the line ends
+# of a text with several lines become another character. In the C locale, because in another
+# one a byte that is no character matches nothing, and the placeholders are all ASCII.
+# Arguments: $1 - the format, $2 - the text
+function bashunit::assert::_matches_format() {
+  local regex count text=$2
+  regex="$(bashunit::format_to_regex "$1")"
+  regex=${regex//$'\n'/$'\v'}
+  case "$text" in *$'\n'*)
+    text=$(builtin printf '%s' "$text" | bashunit::dependencies::run env LC_ALL=C tr '\n' '\v')
+    ;;
+  esac
+  count=$(builtin printf '%s\n' "$text" |
+    bashunit::dependencies::run env LC_ALL=C "$GREP" -cE -e "$regex") || true
+  [ "${count:-0}" -gt 0 ]
+}
+
 function assert_string_matches_format() {
   bashunit::assert::should_skip && return 0
   if [ "$#" -lt 2 ]; then
@@ -1365,10 +1507,7 @@ function assert_string_matches_format() {
   local actual="$2"
   local label_override="${3:-}"
 
-  local regex
-  regex="$(bashunit::format_to_regex "$format")"
-
-  if [ "$(printf '%s' "$actual" | "$GREP" -cE "$regex" || true)" -eq 0 ]; then
+  if ! bashunit::assert::_matches_format "$format" "$actual"; then
     bashunit::assert::fail_with "${label_override:-}" "${actual}" "to match format" "${format}"
     return
   fi
@@ -1387,10 +1526,7 @@ function assert_string_not_matches_format() {
   local actual="$2"
   local label_override="${3:-}"
 
-  local regex
-  regex="$(bashunit::format_to_regex "$format")"
-
-  if [ "$(printf '%s' "$actual" | "$GREP" -cE "$regex" || true)" -gt 0 ]; then
+  if bashunit::assert::_matches_format "$format" "$actual"; then
     bashunit::assert::fail_with "${label_override:-}" "${actual}" "to not match format" "${format}"
     return
   fi

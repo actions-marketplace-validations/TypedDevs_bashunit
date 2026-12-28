@@ -1,43 +1,62 @@
 #!/usr/bin/env bash
 
-# The output primitive every result line goes through, and its TAP variant.
+# The output primitive every result line goes through.
 
 _BASHUNIT_TOTAL_TESTS_COUNT=0
 
-##
-# Emit one progress entry for a finished test, in whichever output mode is
-# active (verbose line, --simple char, or TAP).
-#
-# Lived in state.sh until #868. Rendering from the counter module was a layering
-# inversion, and it was the sole reason for the state -> parallel call cycle that
-# #862 broke; keep it here so state.sh owns counters and the payload only.
-# Arguments: $1 - test type, $2 - already formatted line
-##
+# Bash writes each line of a text on its own, so in a parallel run, the lines of another
+# worker could get in between. With these options, dd writes it in one step. Others, such as
+# cat, let the system copy it, which can overwrite what another worker writes to the same file.
+function bashunit::console_results::print_in_one_piece() {
+  case "$1" in
+  *$'\n'*)
+    if bashunit::parallel::is_enabled && [ -n "$_BASHUNIT_PARALLEL_DD" ] &&
+      "$_BASHUNIT_PARALLEL_DD" bs=1048576 conv=notrunc 2>/dev/null <<<"$1"; then
+      return 0
+    fi
+    ;;
+  esac
+  printf '%s\n' "$1"
+}
+
+# Emit one progress entry in verbose or simple mode. Rendering stays in
+# console code so state owns counters and payloads without a parallel call cycle.
+# Arguments are the test type and an already formatted line.
 function bashunit::console_results::print_line() {
   local type=$1
   local line=$2
 
   ((_BASHUNIT_TOTAL_TESTS_COUNT++)) || true
 
-  bashunit::state::add_test_output "[$type]$line"
+  bashunit::state::add_test_output "$type" "$line"
+
+  if [ -n "$_BASHUNIT_STATE_OUTPUT" ]; then
+    # Who captures the text of an assertion looks at it, so it is the same in each mode.
+    if [ "$BASH_SUBSHELL" -gt "$_BASHUNIT_STATE_SUBSHELL_DEPTH" ] && ! bashunit::state::prints_to_output 1; then
+      bashunit::console_results::print_in_one_piece "$line"
+      return
+    fi
+    if [ -n "$_BASHUNIT_HOOK_DEPTH" ]; then
+      # What a hook of the file prints says why it failed. In a data provider, it would be data.
+      [ -z "$_BASHUNIT_ENV_FILE_CODE" ] || bashunit::console_results::print_in_one_piece "$line"
+      return
+    fi
+    # The error that the file cannot be loaded has the text.
+    case "$_BASHUNIT_ENV_FILE_CODE$_BASHUNIT_LOADING_BOOTSTRAP:$type" in ?*:fail*) return ;; esac
+  fi
 
   if bashunit::env::is_no_progress_enabled; then
     return
   fi
 
-  if bashunit::env::is_tap_output_enabled; then
-    bashunit::console_results::print_tap_line "$type" "$line"
-    return
-  fi
-
-  # json/junit render one document at the end of the run, so a progress char
-  # here would sit in front of it and break the parser.
+  # The other formats render one document at the end of the run, so a progress
+  # char here would sit in front of it and break the parser.
   if bashunit::env::is_machine_output_enabled; then
     return
   fi
 
   if ! bashunit::env::is_simple_output_enabled; then
-    printf "%s\n" "$line"
+    bashunit::console_results::print_in_one_piece "$line"
     return
   fi
 
@@ -64,76 +83,4 @@ function bashunit::console_results::print_line() {
       printf "%s" "$char"
     fi
   fi
-}
-
-
-function bashunit::console_results::print_tap_line() {
-  local type=$1
-  local line=$2
-
-  local clean_line
-  clean_line=$(printf "%s" "$line" | sed 's/\x1B\[[0-9;]*[mK]//g')
-  local test_name="${clean_line#*: }"
-  test_name="${test_name%%$'\n'*}"
-  # Strip trailing whitespace and duration
-  test_name=$(printf "%s" "$test_name" | \
-    sed 's/[[:space:]]*[0-9][0-9]*m\{0,1\}[[:space:]]*[0-9.]*[ms]*[[:space:]]*$//')
-
-  # TAP 13 reads an unescaped `#` on a test line as the start of a directive, so
-  # a title holding one hands the consumer a directive bashunit never meant -- a
-  # failing test titled "... # SKIP ..." is read as not-a-failure and leaves CI
-  # silently. Only the description is escaped; the directives below are ours.
-  # `--report-tap` has done this since #1119 via the same helper.
-  local tap_name
-  tap_name=$(bashunit::reports::__tap_description "$test_name")
-
-  case "$type" in
-  successful)
-    printf "ok %d - %s\n" "$_BASHUNIT_TOTAL_TESTS_COUNT" "$tap_name"
-    ;;
-  failure | failed | failed_snapshot | error)
-    printf "not ok %d - %s\n" "$_BASHUNIT_TOTAL_TESTS_COUNT" "$tap_name"
-    local detail_line
-    printf "  ---\n"
-    while IFS= read -r detail_line; do
-      detail_line=$(printf "%s" "$detail_line" | sed 's/\x1B\[[0-9;]*[mK]//g')
-      if [ -n "$detail_line" ] \
-        && [ "$(echo "$detail_line" | "$GREP" -cF "Failed:" || true)" -eq 0 ] \
-        && [ "$(echo "$detail_line" | "$GREP" -cF "Error:" || true)" -eq 0 ]; then
-        local trimmed="${detail_line#"${detail_line%%[![:space:]]*}"}"
-        printf "  %s\n" "$trimmed"
-      fi
-    done <<< "$clean_line"
-    printf "  ...\n"
-    ;;
-  skipped)
-    local skip_name="${test_name%%   *}"
-    local skip_reason="${test_name#"$skip_name"}"
-    skip_reason="${skip_reason#"${skip_reason%%[![:space:]]*}"}"
-    if [ -n "$skip_reason" ]; then
-      printf "ok %d - %s # SKIP %s\n" \
-        "$_BASHUNIT_TOTAL_TESTS_COUNT" \
-        "$(bashunit::reports::__tap_description "$skip_name")" "$skip_reason"
-    else
-      printf "ok %d - %s # SKIP\n" \
-        "$_BASHUNIT_TOTAL_TESTS_COUNT" "$tap_name"
-    fi
-    ;;
-  incomplete)
-    printf "ok %d - %s # TODO incomplete\n" \
-      "$_BASHUNIT_TOTAL_TESTS_COUNT" "$tap_name"
-    ;;
-  snapshot)
-    printf "ok %d - %s # snapshot\n" \
-      "$_BASHUNIT_TOTAL_TESTS_COUNT" "$tap_name"
-    ;;
-  risky)
-    printf "ok %d - %s # RISKY no assertions\n" \
-      "$_BASHUNIT_TOTAL_TESTS_COUNT" "$tap_name"
-    ;;
-  *)
-    printf "not ok %d - %s\n" \
-      "$_BASHUNIT_TOTAL_TESTS_COUNT" "$tap_name"
-    ;;
-  esac
 }

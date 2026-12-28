@@ -240,10 +240,9 @@ must not depend on each other. Parallel never shuffles: shuffling is opt-in thro
 with [`BASHUNIT_PARALLEL_JOBS`](#parallel-jobs), and use `--no-parallel` to opt out of a
 configured parallel run.
 
-::: warning
-Parallel execution is supported on **macOS**, **Ubuntu**, **Alpine**, and
-**Windows**. On other systems bashunit forces sequential execution to avoid
-inconsistent results.
+::: info
+Parallel execution works on **Linux**, **macOS** and **Windows**. On other systems
+bashunit prints a warning and runs the tests one after another.
 :::
 
 Similar as using `-p|--parallel` option on the [command line](/command-line#parallel).
@@ -351,7 +350,7 @@ Similar as using `--repeat` option on the [command line](/command-line#repeat).
 Turn a run red when a test passed only after a retry. `false` by default, so a flaky test
 stays inside the pass total and the exit code is unchanged.
 
-Similar as using `--fail-on-flaky` option on the [command line](/command-line#fail-on-flaky).
+Similar as using `--fail-on-flaky` option on the [command line](/command-line#flaky-tests).
 
 ## Random order
 
@@ -640,7 +639,7 @@ BASHUNIT_SHOW_INCOMPLETE=false
 
 Specify if you want to display the per-test execution time after running **bashunit**. `auto` by default.
 
-`auto` shows per-test times when the shell has a fork-free high-resolution clock (Bash 5.0+ via `EPOCHREALTIME`, or GNU `date`), and hides them when measuring a test would require forking an interpreter (for example the default Bash 3.2 on macOS, which falls back to `perl`). This keeps a plain run fast on those shells. Set `true` to always measure and show per-test times (paying that cost), or `false` to always hide them. `--profile`, `--verbose`, and the `--report-*`/`--log-junit` reports always measure regardless of this setting.
+`auto` shows per-test times when the shell has a fork-free high-resolution clock (Bash 5.0+ via `EPOCHREALTIME`, or GNU `date`), and hides them when measuring a test would start a slow process. That is so with the default Bash 3.2 of macOS, which needs `date`, or `perl` on older versions. This keeps a plain run fast on those shells. Set `true` to always measure and show per-test times (paying that cost), or `false` to always hide them. `--profile`, `--verbose`, and the `--report-*`/`--log-junit` reports always measure regardless of this setting.
 
 The time format adapts based on duration:
 - Under 1 second: displayed in milliseconds (e.g., `14 ms`)
@@ -775,7 +774,7 @@ Write a Markdown run summary: verdict, counts table, failures with their message
 coverage and slowest tests when those ran. Empty by default. Inside GitHub Actions it is
 also appended to `$GITHUB_STEP_SUMMARY`, for the outermost run only.
 
-Similar as using `--report-md` option on the [command line](/command-line#report-md).
+Similar as using `--report-md` option on the [command line](/command-line#reports).
 
 ## GitHub Actions annotations
 
@@ -785,7 +784,7 @@ Controls GitHub Actions annotations on stdout. `auto` by default: on inside GitH
 quiet everywhere else. Never emitted under a machine `--output` format
 (`tap`, `json`, `junit`).
 
-Similar as using `--gha-annotations` option on the [command line](/command-line#gha-annotations).
+Similar as using `--gha-annotations` option on the [command line](/command-line#github-actions-annotations).
 
 ## Bootstrap
 
@@ -800,7 +799,7 @@ file and use `export -f function_name` to make them available in test subshells.
 This is the recommended pattern for sharing functions across tests.
 :::
 
-Similarly, you can use load an additional file via the [command line](/command-line#environment-bootstrap).
+Similarly, you can load an additional file via the [command line](/command-line#environment-bootstrap).
 
 ::: code-group
 ```bash [Example]
@@ -814,6 +813,8 @@ BASHUNIT_BOOTSTRAP="tests/globals.sh"
 BASHUNIT_BOOTSTRAP="tests/bootstrap.sh"
 ```
 :::
+
+When an assertion in a bootstrap file fails, the run ends with exit code 1 before the first test.
 
 ### Bootstrap arguments
 
@@ -979,15 +980,16 @@ BASHUNIT_NO_PROGRESS=true
 Display captured stdout/stderr output when tests fail with runtime errors or assertion failures. `true` by default.
 
 When a test fails due to a runtime error (command not found, unbound variable, etc.) or
-a failed assertion after the test printed diagnostics, bashunit displays the test's output
-in an "Output:" section to help debug the failure.
+a failed assertion after the test printed diagnostics, bashunit displays what else the test
+printed in an "Output:" section to help debug the failure.
 
 Similar as using `--show-output` or `--no-output-on-failure` options on the [command line](/command-line#show-output-on-failure).
 
 ::: code-group
 ```[Output example]
 ✗ Error: My test function
-    command not found
+    my_command: command not found
+    at tests/example_test.sh:5
     Output:
       Debug: Setting up test
       Running command: my_command
@@ -1001,13 +1003,15 @@ BASHUNIT_SHOW_OUTPUT_ON_FAILURE=false
 
 > `BASHUNIT_NO_DIFF=true|false`
 
-When an `assert_equals`/`assert_same` failure involves a multiline value,
-bashunit renders a git word-diff below the `Expected/but got` header so the
-difference is easy to spot; the inline values are truncated to their first line
-while the diff is shown. Requires git (falls back to the plain output when it is
-unavailable), respects `--no-color`, and never affects single-line failures or
-machine reports (JUnit/TAP/JSON). `false` by default — set `BASHUNIT_NO_DIFF=true`
-to always print the full raw values instead.
+When an assertion compares texts with several lines, such as `assert_same` or
+`assert_equals`, bashunit renders a git word-diff below the `Expected/but got` header so
+the difference is easy to spot; the inline values are truncated to their first line
+while the diff is shown. Requires git (falls back to the full values when it is
+unavailable), respects `--no-color`, and never affects single-line failures.
+`false` by default; set `BASHUNIT_NO_DIFF=true` to always print the full values instead.
+
+Other assertions, such as `assert_contains`, print a text with several lines as it is,
+below its label.
 
 ::: code-group
 ```[Output example]
@@ -1017,6 +1021,14 @@ to always print the full raw values instead.
     alpha
     [-beta-]{+DELTA+}
     gamma
+```
+```[Without a diff]
+✗ Failed: My test function
+    Expected
+      alpha
+      beta
+      gamma
+    to contain 'delta'
 ```
 ```bash [.env to disable]
 BASHUNIT_NO_DIFF=true
@@ -1064,7 +1076,7 @@ BASHUNIT_STRICT_MODE=true
 
 > `BASHUNIT_SKIP_ENV_FILE=true|false`
 
-Skip loading the `.env` file and use the current shell environment only. `false` by default.
+Ignore the settings in `.env` and `.bashunitrc` and use the current shell environment only. [Named suites](#named-suites) still work. `false` by default.
 
 By default, bashunit loads variables from `.env` which can override environment
 variables set in your shell. Enable this option when running in CI/CD pipelines

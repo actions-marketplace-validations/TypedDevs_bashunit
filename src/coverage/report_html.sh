@@ -2,26 +2,10 @@
 
 # HTML coverage report: orchestration and shared helpers.
 
-# Escape HTML special characters.
-#
-# This cannot be `${text//&/&amp;}`. Bash 5.2 made a bare `&` in the
-# REPLACEMENT mean "the matched text", so `${text//</&lt;}` yields `<lt;`
-# there, while escaping it as `\&` to satisfy 5.2 emits a literal backslash on
-# 3.2. No single pattern-substitution form is right across the supported range,
-# and both failure modes are silent, so the escaping goes through a tool with
-# stable semantics.
-function bashunit::coverage::html_escape() {
-  local text="$1"
-  printf "%s" "$text" | sed "s/&/\&amp;/g; s/</\&lt;/g; s/>/\&gt;/g"
-}
-
-# The same escaping for a whole file, one awk pass, emitting one escaped line
-# per source line in order.
-#
-# The per-line call above cost a command substitution AND a `sed` for every
-# line of every page: about 22,000 processes for this repo, which is why an
-# HTML report took 58.7s (#1096). In awk the replacement metacharacter is `&`
-# too, hence the `\&` in each replacement.
+# Escape whole files in one awk pass to avoid a capture and sed per source line.
+# `${text//</&lt;}` cannot do it: since Bash 5.2, `&` means the matched text there,
+# and `\&` writes a backslash on 3.2.
+# Escape & in replacements because it is an awk replacement metacharacter.
 # shellcheck disable=SC2016
 _BASHUNIT_COVERAGE_AWK_HTML_ESCAPE='
 {
@@ -32,14 +16,7 @@ _BASHUNIT_COVERAGE_AWK_HTML_ESCAPE='
 }
 '
 
-##
-# Writes a heredoc block to stdout without forking.
-#
-# `cat <<EOF` is an external command, and the page emitter has 15 such blocks:
-# 1935 forks for a 129-page report, about 3 seconds of it (#1098). A read loop
-# over the same heredoc is a builtin, so the markup stays where it is and the
-# fork does not happen.
-##
+# Emit heredoc markup with builtins to avoid a cat fork for each HTML block.
 function bashunit::coverage::emit_block() {
   local _line
   while IFS= read -r _line || [ -n "$_line" ]; do
@@ -88,8 +65,7 @@ function bashunit::coverage::report_html() {
     bashunit::coverage::path_to_filename_to_slot "$file"
     local safe_filename="$_BASHUNIT_COVERAGE_SAFE_NAME_OUT"
 
-    # US (0x1f), not `|`: a source file whose name contains a pipe truncated in
-    # the index, silently, while the coverage numbers stayed right (#1254).
+    # Separate fields with US (0x1f) so filenames containing | remain intact.
     file_data[file_data_count]="$display_file$(printf '\037')$hit$(printf '\037')$executable"
     file_data[file_data_count]="${file_data[file_data_count]}$(printf '\037')$pct$(printf '\037')$safe_filename"
     file_data_count=$((file_data_count + 1))

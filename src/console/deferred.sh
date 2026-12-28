@@ -17,8 +17,8 @@ function bashunit::console_results::print_failing_tests_and_reset() {
       echo -e "${_BASHUNIT_COLOR_BOLD}There were $total_failed failures:${_BASHUNIT_COLOR_DEFAULT}\n"
     fi
 
-    sed '${/^$/d;}' "$FAILURES_OUTPUT_PATH" | sed 's/^/|/'
-    rm "$FAILURES_OUTPUT_PATH"
+    bashunit::str::edit_bytes $'${/^$/d;}\ns/^/|/' <"$FAILURES_OUTPUT_PATH"
+    bashunit::dependencies::run rm "$FAILURES_OUTPUT_PATH"
 
     echo ""
   fi
@@ -32,7 +32,7 @@ function bashunit::console_results::print_failing_tests_and_reset() {
 ##
 function bashunit::console_results::print_profile_and_reset() {
   if [ ! -s "$PROFILE_OUTPUT_PATH" ]; then
-    rm -f "$PROFILE_OUTPUT_PATH"
+    bashunit::dependencies::run rm -f "$PROFILE_OUTPUT_PATH"
     return
   fi
 
@@ -45,11 +45,12 @@ function bashunit::console_results::print_profile_and_reset() {
   while IFS=$'\t' read -r duration name file; do
     formatted=$(bashunit::console_results::format_duration "$duration")
     printf "  %s\t%s (%s)\n" "$formatted" "$name" "$file"
-  done < <(sort -t"$(printf '\t')" -k1 -rn "$PROFILE_OUTPUT_PATH" | head -n "$count")
+  done < <(bashunit::dependencies::run env LC_ALL=C sort -t $'\t' -k1 -rn "$PROFILE_OUTPUT_PATH" |
+    bashunit::dependencies::run head -n "$count")
 
   echo ""
 
-  rm -f "$PROFILE_OUTPUT_PATH"
+  bashunit::dependencies::run rm -f "$PROFILE_OUTPUT_PATH"
 }
 
 
@@ -77,10 +78,34 @@ function bashunit::console_results::flush_deferred_block() {
     echo -e "${_BASHUNIT_COLOR_BOLD}There were ${total} ${plural}:${_BASHUNIT_COLOR_DEFAULT}\n"
   fi
 
-  tr -d '\r' <"$output_path" | sed '/^[[:space:]]*$/d' | sed 's/^/|/'
-  rm "$output_path"
+  bashunit::str::edit_bytes $'s/\r//g\n/^[[:space:]]*$/d\ns/^/|/' <"$output_path"
+  bashunit::dependencies::run rm "$output_path"
 
   echo ""
+}
+
+
+# Arguments: $1 - lines "<file>:<line>\t<name>\t<name that runs>"
+function bashunit::console_results::print_lookalikes() {
+  [ -n "$1" ] || return 0
+
+  local place name meant count=0 lines
+  lines=()
+  while IFS=$'\t' read -r place name meant; do
+    lines[count]="|$place $name: did you mean $meant?"
+    count=$((count + 1))
+  done <<<"$1"
+
+  local title="There are $count functions that look like a test or a hook, but do not run:"
+  if [ "$count" -eq 1 ]; then
+    title="There is 1 function that looks like a test or a hook, but does not run:"
+  fi
+  if bashunit::env::is_simple_output_enabled; then
+    printf '\n\n'
+  fi
+  printf '%s%s%s\n\n' "$_BASHUNIT_COLOR_BOLD" "$title" "$_BASHUNIT_COLOR_DEFAULT"
+  printf '%s\n' "${lines[@]}"
+  printf '\n'
 }
 
 

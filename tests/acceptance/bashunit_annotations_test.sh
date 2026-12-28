@@ -4,7 +4,6 @@
 # integration test needs 30s while the other 400 stay strict.
 
 function set_up_before_script() {
-  TEST_ENV_FILE="tests/acceptance/fixtures/.env.default"
   FIXTURE="tests/acceptance/fixtures/test_bashunit_annotations.sh"
   BAD_TIMEOUT="tests/acceptance/fixtures/test_bashunit_annotations_bad_timeout.sh"
   BAD_RETRY="tests/acceptance/fixtures/test_bashunit_annotations_bad_retry.sh"
@@ -22,7 +21,7 @@ function tear_down() {
 
 function run_fixture() { # $1 = extra flags, $2 = filter
   # shellcheck disable=SC2086
-  NO_COLOR=1 ./bashunit --no-parallel --env "$TEST_ENV_FILE" $1 \
+  NO_COLOR=1 run_bashunit --no-parallel $1 \
     --filter "$2" "$FIXTURE" 2>&1 || true
 }
 
@@ -33,6 +32,36 @@ function test_skip_annotation_reports_the_test_skipped_with_its_reason() {
   assert_contains "Skipped: Annotated skip never runs" "$output"
   assert_contains "needs a live database" "$output"
   assert_not_contains "unreachable" "$output"
+}
+
+function test_skip_annotation_runs_no_hook() {
+  local dir
+  dir="$(bashunit::temp_dir)"
+  printf '%s\n' \
+    'function set_up() { echo set_up >>"$LOG"; }' \
+    'function tear_down() { echo tear_down >>"$LOG"; }' \
+    '# @skip not now' \
+    'function test_without_its_hooks() { echo test >>"$LOG"; }' >"$dir/skip_test.sh"
+
+  LOG="$dir/log" run_bashunit --no-parallel "$dir/skip_test.sh" >/dev/null 2>&1 || true
+
+  assert_file_not_exists "$dir/log"
+}
+
+function test_skip_annotation_does_not_run_the_data_provider() {
+  local dir output
+  dir="$(bashunit::temp_dir)"
+  printf '%s\n' \
+    'function rows() { echo rows >>"$LOG"; no_such_command_docker ps; }' \
+    '# @skip needs docker' \
+    '# @data_provider rows' \
+    'function test_with_rows() { echo test >>"$LOG"; }' >"$dir/rows_test.sh"
+
+  output=$(LOG="$dir/log" NO_COLOR=1 run_bashunit --no-parallel --detailed "$dir/rows_test.sh" 2>&1) || true
+
+  assert_contains "↷ Skipped: With rows    needs docker" "$output"
+  assert_contains "1 skipped, 1 total" "$output"
+  assert_file_not_exists "$dir/log"
 }
 
 function test_skip_annotation_works_without_a_reason_and_on_both_definition_styles() {
@@ -76,7 +105,7 @@ function test_a_blank_line_breaks_the_annotation_block() {
 
 function test_annotations_work_under_parallel() {
   local output
-  output=$(NO_COLOR=1 ./bashunit --parallel --env "$TEST_ENV_FILE" \
+  output=$(NO_COLOR=1 run_bashunit --parallel \
     --filter "test_annotated_skip_never_runs" "$FIXTURE" 2>&1 || true)
 
   assert_contains "1 skipped" "$output"
@@ -86,7 +115,7 @@ function test_annotations_work_under_parallel() {
 function test_a_malformed_timeout_fails_the_run() {
   local ec=0
   local output
-  output=$(NO_COLOR=1 ./bashunit --no-parallel --env "$TEST_ENV_FILE" "$BAD_TIMEOUT" 2>&1) || ec=$?
+  output=$(NO_COLOR=1 run_bashunit --no-parallel "$BAD_TIMEOUT" 2>&1) || ec=$?
 
   assert_general_error "" "" "$ec"
   assert_contains "@timeout" "$output"
@@ -96,7 +125,7 @@ function test_a_malformed_timeout_fails_the_run() {
 function test_a_malformed_retry_fails_the_run() {
   local ec=0
   local output
-  output=$(NO_COLOR=1 ./bashunit --no-parallel --env "$TEST_ENV_FILE" "$BAD_RETRY" 2>&1) || ec=$?
+  output=$(NO_COLOR=1 run_bashunit --no-parallel "$BAD_RETRY" 2>&1) || ec=$?
 
   assert_general_error "" "" "$ec"
   assert_contains "@retry" "$output"
@@ -131,7 +160,7 @@ function run_bad_annotation_fixture() { # $1 = annotation line, $2 = parallel fl
 
   BAD_ANNOTATION_EC=0
   BAD_ANNOTATION_OUTPUT=$(CLEANUP_MARKER="$BAD_ANNOTATION_MARKER" NO_COLOR=1 \
-    ./bashunit "$2" --env "$TEST_ENV_FILE" "$fixture" 2>&1) || BAD_ANNOTATION_EC=$?
+    run_bashunit "$2" "$fixture" 2>&1) || BAD_ANNOTATION_EC=$?
 }
 
 # A malformed annotation aborts from inside call_test_functions, which used to
@@ -189,7 +218,7 @@ function run_bad_annotation_alongside_a_passing_file() { # $1 = annotation line
   BAD_ANNOTATION_JUNIT="$(bashunit::temp_file)"
   BAD_ANNOTATION_EC=0
   BAD_ANNOTATION_OUTPUT=$(CLEANUP_MARKER="$BAD_ANNOTATION_MARKER" NO_COLOR=1 \
-    ./bashunit --parallel --env "$TEST_ENV_FILE" \
+    run_bashunit --parallel \
     --log-junit "$BAD_ANNOTATION_JUNIT" "$dir" 2>&1) || BAD_ANNOTATION_EC=$?
 }
 
@@ -265,7 +294,7 @@ function run_indexed_metadata_fixture() {
     'function test_indexed_excluded() { assert_same excluded selected; }' \
     >"$dir/second_test.sh"
 
-  output=$(METADATA_MARKERS="$dir" ./bashunit "$mode" --env "$TEST_ENV_FILE" \
+  output=$(METADATA_MARKERS="$dir" run_bashunit "$mode" \
     --random-order --seed 42 --filter indexed --exclude-filter indexed_excluded \
     "$dir/first_test.sh" "$dir/second_test.sh" 2>&1) || status=$?
 
@@ -276,4 +305,25 @@ function run_indexed_metadata_fixture() {
   assert_same '2' "$(wc -l <"$dir/alpha" | tr -d ' ')"
   assert_same '2' "$(wc -l <"$dir/beta" | tr -d ' ')"
   assert_file_not_exists "$dir/unexpected"
+}
+
+function test_annotation_abort_on_a_helper_has_no_rerun_id() {
+  local file output status=0
+  file="$(bashunit::temp_file)"
+  printf '%s\n' '# @retry abc' 'invalid_retry_helper() { :; }' \
+    'test_after_invalid_helper() { assert_same ok ok; }' >"$file"
+  output=$(./bashunit --parallel --output json "$file" 2>/dev/null) || status=$?
+  assert_same 1 "$status"
+  assert_contains 'invalid_retry_helper' "$output"
+  assert_not_contains '"id":' "$output"
+}
+
+function test_annotation_abort_keeps_the_id_in_a_file_with_multiple_tests() {
+  local file output status=0
+  file="$(bashunit::temp_file)"
+  printf '%s\n' '# @retry abc' 'test_bad_retry_id() { :; }' \
+    'test_after_bad_retry_id() { assert_same ok ok; }' >"$file"
+  output=$(./bashunit --parallel --output json "$file" 2>/dev/null) || status=$?
+  assert_same 1 "$status"
+  assert_contains "\"id\": \"$file::test_bad_retry_id\"" "$output"
 }

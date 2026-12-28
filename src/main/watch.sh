@@ -10,9 +10,9 @@ function bashunit::main::watch_get_checksum() {
   for file in "${paths[@]+"${paths[@]}"}"; do
     if [ -d "$file" ]; then
       local found
-      found=$(find "$file" -name '*.sh' -type f \
+      found=$(find -H "$file" -name '*.sh' -type f \
         -exec stat -c '%Y %n' {} + 2>/dev/null ||
-        find "$file" -name '*.sh' -type f \
+        find -H "$file" -name '*.sh' -type f \
           -exec stat -f '%m %N' {} + 2>/dev/null) || true
       checksum="${checksum}${found}"
     elif [ -f "$file" ]; then
@@ -52,7 +52,12 @@ function bashunit::main::watch_loop() {
         "${_BASHUNIT_COLOR_SKIPPED}" \
         "${_BASHUNIT_COLOR_DEFAULT}"
 
+      # Not `|| true`: a command that fails would no longer stop a hook.
       (
+        _BASHUNIT_IN_WATCH_LOOP=true
+        # A subshell starts without the exit handler of the main shell.
+        bashunit::env::own_exit_trap
+        trap 'bashunit::env::on_own_exit bashunit::env::fail_ended_run "$?"' EXIT
         if [ $# -gt 0 ]; then
           bashunit::main::exec_tests \
             "$filter" "$tag_filter" \
@@ -62,7 +67,7 @@ function bashunit::main::watch_loop() {
             "$filter" "$tag_filter" \
             "$exclude_tag_filter"
         fi
-      ) || true
+      )
 
       printf "\n%s[watch] Waiting for changes...%s\n" \
         "${_BASHUNIT_COLOR_SKIPPED}" \

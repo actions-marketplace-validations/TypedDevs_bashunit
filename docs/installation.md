@@ -291,7 +291,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v6
-      # @v0 tracks the latest release within the v0 major.
+      # @v0 tracks the latest release of this major version.
       # For an immutable pin use a commit SHA: TypedDevs/bashunit@<sha> # {{ pkg.version }}
       - uses: TypedDevs/bashunit@v0
         with:
@@ -398,6 +398,24 @@ https://github.com/TypedDevs/bashunit/blob/main/.github/workflows/test-action.ym
 bashunit's `tests.yml` runs the in-repo entrypoint instead, so it is not an install example.
 :::
 
+## pre-commit
+
+If your project manages git hooks with [pre-commit](https://pre-commit.com), add bashunit as a hook:
+
+```yaml-vue
+# .pre-commit-config.yaml
+repos:
+  - repo: https://github.com/TypedDevs/bashunit
+    rev: {{ pkg.version }}
+    hooks:
+      - id: bashunit
+        args: [tests/, --parallel] # optional, bashunit's own defaults otherwise
+```
+
+The hook runs when a commit stages at least one shell file, and a failing test blocks the commit.
+It runs your whole suite rather than only the staged files, because a change to a source file can break a test that was not touched.
+The hook is available from version 0.54.0 on.
+
 ## Updating
 
 For the `install.sh`, GitHub Action and bashdep routes, upgrade the binary in place:
@@ -406,7 +424,7 @@ For the `install.sh`, GitHub Action and bashdep routes, upgrade the binary in pl
 ./lib/bashunit upgrade
 ```
 
-It downloads the newest release over the same file, and prints
+It downloads the newest release, checks its checksum, then replaces the same file. It prints
 `> You are already on latest version` when there is nothing to do.
 
 Package-manager installs update through their own manager instead: `brew upgrade bashunit`,
@@ -437,6 +455,12 @@ autoload -Uz compinit && compinit
 :::
 
 A CI test fails if a CLI flag is missing from the completion scripts.
+
+## VS Code
+
+The [bashunit extension](https://github.com/TypedDevs/bashunit/tree/main/editors/vscode) for Visual Studio Code lists your tests in the Test Explorer and runs them with a click. When a test fails, you see the expected and the actual value at the line of the assertion.
+
+![The Test Explorer beside a failed test, which shows the expected and the actual value](https://github.com/TypedDevs/bashunit/raw/HEAD/editors/vscode/images/test-explorer.png)
 
 ## Related
 

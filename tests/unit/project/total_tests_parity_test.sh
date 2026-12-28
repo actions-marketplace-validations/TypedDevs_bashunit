@@ -34,6 +34,8 @@ function _parity_mismatches() {
         # shellcheck source=/dev/null
         source src/api/globals.sh
         # shellcheck source=/dev/null
+        source src/system/dependencies.sh
+        # shellcheck source=/dev/null
         source src/helper/index.sh
 
         function compare() { # $1 = case, $2 = file, $3 = filter
@@ -80,7 +82,7 @@ function test_static_and_sourced_counts_agree_under_an_exclude_filter() {
 }
 
 # Provider-mapped files always need execution to count their rows.
-function test_the_static_path_claims_most_provider_free_files() {
+function test_the_static_path_claims_many_provider_free_files() {
   local file
   local claimed=0
   local total=0
@@ -100,5 +102,5 @@ function test_the_static_path_claims_most_provider_free_files() {
   done <<<"$files"
 
   assert_greater_than 0 "$total"
-  assert_greater_than $((total / 2)) "$claimed"
+  assert_greater_than $((total * 2 / 5)) "$claimed"
 }

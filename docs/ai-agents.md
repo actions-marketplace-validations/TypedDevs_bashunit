@@ -34,6 +34,7 @@ message and the exact source line:
   "tests": [
     { "file": "tests/math_test.sh", "name": "Passes", "status": "passed", "duration_ms": 9, "message": "" },
     { "file": "tests/math_test.sh", "name": "Fails", "status": "failed", "duration_ms": 15,
+      "expected": "a", "actual": "b",
       "message": "✗ Failed: Fails\n    Expected 'a'\n    but got  'b'\n    at tests/math_test.sh:7" }
   ]
 }
@@ -55,9 +56,10 @@ TAP version 13
 ok 1 - Passes
 not ok 2 - Fails
   ---
-  Expected 'a'
-  but got  'b'
-  at tests/math_test.sh:7
+  message: |
+    Expected 'a'
+    but got  'b'
+    at tests/math_test.sh:7
   ...
 
 1..2
@@ -126,7 +128,7 @@ Add these API rules to your `AGENTS.md`, `CLAUDE.md`, or equivalent:
 - A failed call assertion prints the spy's recorded calls under the diff — read that block
   before guessing why it failed, it is usually enough to fix the test in one pass.
 - A call assertion on a name that was never passed to `bashunit::spy` fails with
-  `was never registered as a spy`. Spies do not survive across tests, so register the
+  `to be a spy; create it first`. Spies do not survive across tests, so register the
   spy inside the test that asserts on it.
 - `assert_have_been_called_with` joins the expected arguments with spaces, so it cannot
   tell `cmd "a b"` from `cmd a b` — a quoting bug passes it. Use

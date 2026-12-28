@@ -50,22 +50,22 @@ Sixteen, in load order. The order is the dependency layering: leaves first.
 |---|---|---|---|---|
 | 1 | `dev/` | 1 | 18 | debug helpers; **excluded from the build** |
 | 2 | `system/` | 5 | 236 | capability probing: OS, `command -v`, small I/O, Bash version tiers |
-| 3 | `util/` | 4 | 735 | computation: strings, arithmetic, time |
+| 3 | `util/` | 5 | 735 | computation: strings, arithmetic, time, similar names |
 | 4 | `api/` | 5 | 205 | the surface a user's test file calls (except assertions) |
-| 5 | `config/` | 5 | 1163 | `BASHUNIT_*` defaults, scratch dirs, parallel mode, rerun cache, named suites |
-| 6 | `coverage/` | 16 | 3277 | line/branch tracking, diff coverage and the five report formats |
-| 7 | `state/` | 6 | 474 | counters, per-test context, result payload, parallel aggregation |
+| 5 | `config/` | 7 | 1629 | `BASHUNIT_*` defaults, scratch dirs, parallel mode, rerun cache, named suites |
+| 6 | `coverage/` | 17 | 3510 | line/branch tracking, diff coverage and the five report formats |
+| 7 | `state/` | 7 | 474 | counters, per-test context, result payload, parallel aggregation |
 | 8 | `console/` | 9 | 1278 | everything printed: palette, header, per-test lines, totals |
 | 9 | `helper/` | 10 | 1789 | naming, discovery, data providers, tags, per-test annotations, encoding |
 | 10 | `cli/` | 5 | 445 | the `doc`/`init`/`upgrade`/`watch` subcommand implementations |
 | 11 | `assert/` | 11 | 2326 | every assertion |
 | 12 | `doubles/` | 4 | 505 | spies and mocks — **sourced by `assert/index.sh`, not the entrypoint** |
-| 13 | `reports/` | 8 | 738 | JUnit, TAP, JSON, GHA, HTML and Markdown writers |
-| 14 | `runner/` | 13 | 2664 | the file loop, per-test execution, retry, result parsing, `--list` |
+| 13 | `reports/` | 9 | 738 | JUnit, TAP, JSON, GHA, HTML and Markdown writers |
+| 14 | `runner/` | 16 | 2664 | the file loop, per-test execution, retry, result parsing, `--list` |
 | 15 | `benchmark/` | 6 | 649 | the bench implementation (`runner/bench.sh` is its loop) |
 | 16 | `main/` | 8 | 1473 | flag parsing per subcommand and the run lifecycle |
 
-The file counts sum to 115, which is every `.sh` file in `src/`. Re-run this check
+The file counts sum to 125, which is every `.sh` file in `src/`. Re-run this check
 when editing this table, because both of its previous errors came from counting the wrong way.
 `doubles/` was absent entirely: the table was generated from the entrypoint's `source` lines,
 and `doubles/` is the one module the entrypoint does not source, so it fell through while the
@@ -88,9 +88,11 @@ Most of it is ordinary dependency layering, but three points are genuinely load-
   `system/dependencies.sh` repeats them at module #2 — both before `api/` (#4) loads.
   The line is worth keeping for anything that sources `api/globals.sh` alone; moving
   `api/` would not turn strict mode off.
-* **`config/env.sh` executes at source time** — it loads `.bashunitrc` and `.env` and creates
-  the scratch dirs. It must come before `console/`, whose palette is built at file scope from
-  the values it resolves.
+  **Updated 2026-12-21: both lines are gone.** Only the entrypoint sets the options, after
+  it checks the version: on Bash 3.0, `pipefail` hides failing commands.
+* **`config/env.sh` and `config/scratch.sh` execute at source time**: `env.sh` loads
+  `.bashunitrc` and `.env`, and `scratch.sh` creates the scratch dirs. They must come before
+  `console/`, whose palette is built at file scope from the values they resolve.
 * **`main/` is sourced last**, after everything it dispatches to. This is a description of
   the current order rather than a proven constraint: sourcing `main/` first was tried and
   the suite still passed, because every call it makes resolves at runtime.
@@ -107,7 +109,9 @@ invisible to it.
 2. build::process_file    for each: emit `# <repo-relative path>`, then the file body
                           (shebang stripped), THEN recurse into its own `source` lines
                           dedupe on the repo-relative path
-3.                        strip every `^source ` line from the result
+3.                        put the entrypoint around the modules: what stands above its first
+                          `source` (shell options, paths, early flags) goes before them,
+                          the rest after them; strip every `^source ` line from the result
 4. build::embed_docs      swap docs/assertions.md into a heredoc between the markers
                           in src/cli/doc.sh, so the binary needs no docs/ directory
 5. build::strip_comments  parse the assembled Bash and remove source comments, retaining
@@ -179,8 +183,9 @@ artifact — its code content should be identical.
 * Each file is small enough to read whole. The two largest are deliberate and were re-examined
   more than once: `assert/core.sh` (970 lines) is one assertion catalogue whose size is
   inherent to holding 42 assertions, and `main/test.sh` (489) is a single `case` over ~60
-  flags, which is the one shape that must not be cut across files. `config/env.sh` (754) is
-  likewise whole: 51 functions, but 33 of them are `is_*` predicates over one concern.
+  flags, which is the one shape that must not be cut across files. `config/env.sh` was
+  split in #1514 by job: loading settings (`env.sh`), the `is_*` readers (`settings.sh`) and
+  the scratch dirs (`scratch.sh`).
 
 **Bad**
 

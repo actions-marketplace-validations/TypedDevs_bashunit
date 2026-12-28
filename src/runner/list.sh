@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 
 # `--list` / `--dry-run`: report which tests a run would execute, without
-# executing any of them (#1007).
+# executing any of them.
 #
 # The listing hooks into load_test_files *after* every selection step (file
 # shuffle, --filter, definition-line ordering, --tag/--exclude-tag,
@@ -14,9 +14,13 @@
 _BASHUNIT_LIST_JSON_ITEMS=""
 _BASHUNIT_LIST_COUNT=0
 
-function bashunit::runner::list_reset() {
-  _BASHUNIT_LIST_JSON_ITEMS=""
-  _BASHUNIT_LIST_COUNT=0
+_BASHUNIT_LIST_INCOMPLETE=false
+
+# Arguments: $1 - a test file that cannot be loaded, $2 - the error
+function bashunit::runner::list_load_failure() {
+  _BASHUNIT_LIST_INCOMPLETE=true
+  printf "%sError: cannot load '%s'%s\n%s\n" \
+    "$_BASHUNIT_COLOR_FAILED" "$1" "$_BASHUNIT_COLOR_DEFAULT" "$2" >&2
 }
 
 ##
@@ -31,7 +35,7 @@ function bashunit::runner::list_functions() {
   bashunit::runner::order_functions_for_script "$script" "$fns"
 
   # --list-tags wants only the names, and gets them from the same scan: the map
-  # builder accumulates every tag it sees into _BASHUNIT_SEEN_TAGS (#1265). No
+  # builder accumulates every tag it sees into _BASHUNIT_SEEN_TAGS. No
   # test ids are emitted, so the answer can be piped straight into another
   # command.
   if bashunit::env::is_list_tags_enabled; then
@@ -52,14 +56,16 @@ function bashunit::runner::list_functions() {
     [ -z "$fn" ] && continue
     _BASHUNIT_LIST_COUNT=$((_BASHUNIT_LIST_COUNT + 1))
 
+    bashunit::helper::test_id_to_slot "$script" "$fn"
+    local test_id=$_BASHUNIT_HELPER_TEST_ID_OUT
     if [ "$wants_json" = false ]; then
-      printf '%s::%s\n' "$script" "$fn"
+      printf '%s\n' "$test_id"
       continue
     fi
 
     local name line tags tags_json tag
     name=$(bashunit::helper::normalize_test_function_name "$fn")
-    line=$(bashunit::helper::get_function_line_number "$fn")
+    line=$(bashunit::helper::get_function_line_number "$fn" "$script")
     bashunit::helper::tags_for_function "$fn"
     tags="$_BASHUNIT_TAGS_OUT"
 
@@ -82,10 +88,13 @@ function bashunit::runner::list_functions() {
       tags_json="$tags_json\"$(bashunit::reports::__json_escape "$tag")\""
     done
 
+    bashunit::reports::__json_escape_to_slot "$test_id" true
+    local escaped_id=$_BASHUNIT_REPORTS_JSON_ESCAPE_OUT
     local item
     item="{\"file\":\"$(bashunit::reports::__json_escape "$script")\""
     item="$item,\"function\":\"$(bashunit::reports::__json_escape "$fn")\""
     item="$item,\"name\":\"$(bashunit::reports::__json_escape "$name")\""
+    item="$item,\"id\":\"$escaped_id\""
     item="$item,\"line\":${line:-0}"
     item="$item,\"tags\":[$tags_json]}"
 
@@ -110,7 +119,7 @@ function bashunit::runner::list_render_tags() {
   IFS=','
   for tag in $_BASHUNIT_SEEN_TAGS; do
     printf '%s\n' "$tag"
-  done | sort -u
+  done | bashunit::dependencies::run sort -u
   IFS="$old_ifs"
 }
 

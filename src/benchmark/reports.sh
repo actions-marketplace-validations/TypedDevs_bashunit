@@ -1,15 +1,7 @@
 #!/usr/bin/env bash
 
-# JSON and JUnit writers for a bench run.
-#
-# The console table is the only thing a benchmark run used to leave behind, so
-# nothing could be stored as a CI artifact, charted over time, or compared by a
-# later run. These two writers exist for that, and for the regression gate
-# built on top of them.
-#
-# They do not reuse src/reports/: those writers are shaped around a test's
-# pass/fail/skip verdict and its assertion counts, while a benchmark row is
-# timings. What is shared is the JUnit and JSON escaping.
+# Benchmark reports carry timing rows for artifacts and regression checks.
+# Test reports carry verdicts and assertion counts, so only escaping is shared.
 
 _BASHUNIT_BENCH_STATS_MIN_OUT=""
 _BASHUNIT_BENCH_STATS_MAX_OUT=""
@@ -20,7 +12,7 @@ _BASHUNIT_BENCH_STATS_MEDIAN_OUT=""
 # the slots above.
 #
 # One awk pass under LC_ALL=C: the decimal separator is a comma in several of
-# the locales CI runs, and a report that says "1,5" is not JSON (#912).
+# the locales CI runs, and a report that says "1,5" is not JSON.
 # Arguments: $1 - space-separated durations
 ##
 function bashunit::benchmark::stats_to_slots() {
@@ -32,7 +24,7 @@ function bashunit::benchmark::stats_to_slots() {
   [ -n "$durations" ] || return 0
 
   local stats
-  stats=$(printf '%s\n' "$durations" | env LC_ALL=C awk '
+  stats=$(printf '%s\n' "$durations" | bashunit::dependencies::run env LC_ALL=C awk '
     {
       n = 0
       for (i = 1; i <= NF; i++) { values[++n] = $i + 0 }
@@ -99,9 +91,9 @@ function bashunit::benchmark::report_json() {
   local output_file=$1
 
   local timestamp
-  timestamp=$(date '+%Y-%m-%dT%H:%M:%S')
+  timestamp=$(bashunit::dependencies::run date '+%Y-%m-%dT%H:%M:%S')
   local os
-  os=$(uname -s 2>/dev/null || printf 'unknown')
+  os=$(bashunit::dependencies::run uname -s 2>/dev/null || printf 'unknown')
 
   {
     printf '{\n'
@@ -155,7 +147,7 @@ function bashunit::benchmark::report_junit() {
   local output_file=$1
 
   local timestamp
-  timestamp=$(date '+%Y-%m-%dT%H:%M:%S')
+  timestamp=$(bashunit::dependencies::run date '+%Y-%m-%dT%H:%M:%S')
   local total=${#_BASHUNIT_BENCH_NAMES[@]}
   local failures=0
   local i verdict
@@ -177,20 +169,21 @@ function bashunit::benchmark::report_junit() {
     printf '  <testsuite name="benchmarks" tests="%s" failures="%s" errors="0" time="%s" timestamp="%s">\n' \
       "$total" "$failures" "$run_seconds" "$timestamp"
 
-    local name label file classname seconds threshold
+    local name label file seconds threshold
     for i in $(bashunit::benchmark::_indexes); do
       name="${_BASHUNIT_BENCH_NAMES[$i]:-}"
       bashunit::helper::normalize_test_function_name_to_slot "$name"
-      label=$(bashunit::reports::__xml_escape "$_BASHUNIT_HELPER_NORMALIZED_OUT")
-      file="${_BASHUNIT_BENCH_FILES[$i]:-}"
+      bashunit::reports::__xml_escape_to_slot "$_BASHUNIT_HELPER_NORMALIZED_OUT"
+      label=$_BASHUNIT_REPORTS_XML_ESCAPE_OUT
+      bashunit::reports::__xml_escape_to_slot "${_BASHUNIT_BENCH_FILES[$i]:-}"
+      file=$_BASHUNIT_REPORTS_XML_ESCAPE_OUT
       bashunit::reports::__junit_classname "$file"
-      classname=$_BASHUNIT_REPORTS_CLASSNAME_OUT
       bashunit::reports::__ms_to_s "${_BASHUNIT_BENCH_AVERAGES[$i]:-0}"
       seconds=$_BASHUNIT_REPORTS_MS_TO_S_OUT
       threshold="${_BASHUNIT_BENCH_MAX_MILLIS[$i]:-}"
 
       printf '    <testcase classname="%s" name="%s" file="%s" time="%s">\n' \
-        "$classname" "$label" "$(bashunit::reports::__xml_escape "$file")" "$seconds"
+        "$_BASHUNIT_REPORTS_CLASSNAME_OUT" "$label" "$file" "$seconds"
       if [ "$(bashunit::benchmark::_verdict "$i")" = "false" ]; then
         printf '      <failure message="%s" type="PerformanceRegression">%s</failure>\n' \
           "average ${_BASHUNIT_BENCH_AVERAGES[$i]:-0}ms exceeds @max_ms ${threshold}" \

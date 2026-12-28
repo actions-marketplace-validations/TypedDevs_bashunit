@@ -35,6 +35,23 @@ function bashunit::rerun::record_ran() {
   builtin printf '%s:%s\n' "$test_file" "$fn_name" 2>/dev/null >>"$RERUN_RAN_OUTPUT_PATH" || true
 }
 
+# Cache lookup and replacement must compare paths relative to the same working directory.
+function bashunit::rerun::_compare_entries() {
+  local program=$1
+  shift
+  _BASHUNIT_RERUN_WORKING_DIR="${BASHUNIT_WORKING_DIR:-$PWD}" "$AWK" '
+    BEGIN {
+      working_dir = ENVIRON["_BASHUNIT_RERUN_WORKING_DIR"]
+      sub(/\/$/, "", working_dir)
+    }
+    function entry_key(entry) {
+      while (substr(entry, 1, 2) == "./") entry = substr(entry, 3)
+      if (substr(entry, 1, 1) != "/") entry = working_dir "/" entry
+      return entry
+    }
+  '"$program" "$@"
+}
+
 function bashunit::rerun::persist() {
   local cache previous=""
   cache="$(bashunit::rerun::cache_file)"
@@ -60,25 +77,32 @@ function bashunit::rerun::persist() {
   fi
   local dir="${cache%/*}"
   if [ "$dir" != "$cache" ]; then
-    mkdir -p "$dir" 2>/dev/null || return 0
+    bashunit::dependencies::run mkdir -p "$dir" 2>/dev/null || return 0
+  fi
+  if [ -f "$cache" ] && [ ! -w "$cache" ]; then
+    return 0
   fi
 
-  _BASHUNIT_RERUN_WORKING_DIR="${BASHUNIT_WORKING_DIR:-$PWD}" awk '
-    BEGIN {
-      working_dir = ENVIRON["_BASHUNIT_RERUN_WORKING_DIR"]
-      sub(/\/$/, "", working_dir)
-    }
-    function entry_key(entry) {
-      while (substr(entry, 1, 2) == "./") entry = substr(entry, 3)
-      if (substr(entry, 1, 1) != "/") entry = working_dir "/" entry
-      return entry
-    }
+  # Another run in the same folder can read or write the file right now, so swap in
+  # a new one. That would replace a link, and take the file away from its owner.
+  local next="$cache.$$" written=true
+  if [ -L "$cache" ] || [ -d "$cache" ] || { [ -e "$cache" ] && [ ! -O "$cache" ]; } ||
+    ! { true >|"$next"; } 2>/dev/null; then
+    next=$cache
+  fi
+  bashunit::rerun::_compare_entries '
     FILENAME == ARGV[1] { ran[entry_key($0)] = 1; next }
     FILENAME == ARGV[2] && (entry_key($0) in ran) { next }
     NF && !seen[$0]++ { print }
-  ' "$ran" - "$collected" 2>/dev/null >"$cache" <<EOF || true
+  ' "$ran" - "$collected" 2>/dev/null >|"$next" <<EOF || written=false
 $previous
 EOF
+  if [ "$next" = "$cache" ]; then
+    return 0
+  fi
+  if [ "$written" != true ] || ! bashunit::dependencies::run mv -f "$next" "$cache" 2>/dev/null; then
+    bashunit::dependencies::run rm -f "$next"
+  fi
 }
 
 ##
@@ -89,7 +113,7 @@ function bashunit::rerun::load() {
   cache="$(bashunit::rerun::cache_file)"
   _BASHUNIT_RERUN_ENTRIES=""
   [ -f "$cache" ] || return 0
-  _BASHUNIT_RERUN_ENTRIES="$(cat "$cache" 2>/dev/null)"
+  _BASHUNIT_RERUN_ENTRIES="$(bashunit::dependencies::run cat "$cache" 2>/dev/null)"
 }
 
 function bashunit::rerun::has_entries() {
@@ -101,7 +125,7 @@ function bashunit::rerun::has_entries() {
 ##
 function bashunit::rerun::files() {
   [ -n "$_BASHUNIT_RERUN_ENTRIES" ] || return 0
-  printf '%s\n' "$_BASHUNIT_RERUN_ENTRIES" | awk '
+  printf '%s\n' "$_BASHUNIT_RERUN_ENTRIES" | "$AWK" '
     NF {
       file = $0
       sub(/:[^:]*$/, "", file)
@@ -122,6 +146,14 @@ $_BASHUNIT_RERUN_ENTRIES
 $file:$fn
 "*) return 0 ;;
   esac
+  if [ -n "${_BASHUNIT_EXACT_FUNCTION:-}" ]; then
+    _BASHUNIT_RERUN_TARGET="$file:$fn" bashunit::rerun::_compare_entries '
+      BEGIN { target = entry_key(ENVIRON["_BASHUNIT_RERUN_TARGET"]) }
+      entry_key($0) == target { found = 1; exit }
+      END { exit !found }
+    ' <<<"$_BASHUNIT_RERUN_ENTRIES"
+    return $?
+  fi
   return 1
 }
 

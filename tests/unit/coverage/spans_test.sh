@@ -130,6 +130,33 @@ function test_a_multi_line_single_quoted_string_stays_open() {
   assert_same "110" "$(open_flags "x='{" '  "a": 1' "}'")"
 }
 
+# In `$'..'`, a backslash escapes the quote, which it does not in `'..'`.
+# @data_provider provide_escaped_quotes
+function test_an_escaped_quote_ends_only_a_plain_string() {
+  local expected=$1 stack=$2 file
+  shift 2
+  file="$(bashunit::temp_file spans)"
+  printf '%s\n' "$@" >"$file"
+
+  assert_same "$expected" "$(open_flags "$@")"
+  assert_same "$stack" "$(stack_for_file "$file")"
+  assert_same "$stack" "$(awk_stack_for_file "$file")"
+}
+
+function provide_escaped_quotes() {
+  bashunit::data_set 00 "" "x=\$'it\\'s'" ":"
+  bashunit::data_set 1 E "x=\$'it\\'"
+  bashunit::data_set 110 "" "x=\$'one" "it\\'s" "three'"
+  bashunit::data_set 00 "" "x=\$'a\\\\'" ":"
+  bashunit::data_set 00 "" "x='it\\'" ":"
+  bashunit::data_set 00 "" "x=\\\$'it\\'" ":"
+  bashunit::data_set 00 "" "x=\"\$'\"" ":"
+  # Two dollar signs are the number of the process.
+  bashunit::data_set 00 "" "x=\$\$'it\\'" ":"
+  bashunit::data_set 00 "" "x=\$\$\$'it\\'s'" ":"
+  bashunit::data_set 00 "" "x=\\\$\$'it\\'s'" ":"
+}
+
 function test_a_multi_line_double_quoted_string_stays_open() {
   assert_same "10" "$(open_flags 'x="one' 'two"')"
 }
@@ -233,13 +260,37 @@ function test_a_heredoc_hit_covers_its_body() {
   assert_same "$(printf '%s\n' '1:1' '2:1' '3:1' '4:1')" "$(hits_for "$src" 1)"
 }
 
-function test_a_multi_line_command_substitution_is_left_alone() {
+function test_the_commands_of_a_multi_line_substitution_are_left_alone() {
   # Its interior lines are real commands: they get their own DEBUG hits, so
   # crediting them from the opening line would report lines that never ran.
   local src="$WORK/cmdsub.sh"
-  printf '%s\n' 'x=$(' '  compute_a' '  compute_b' ')' >"$src"
+  printf '%s\n' 'x=$(' '  compute_a' '  compute_b' ') || exit 1' >"$src"
 
-  assert_same "1:1" "$(hits_for "$src" 1)"
+  assert_same $'1:1\n4:1' "$(hits_for "$src" 1)"
+  assert_same $'1:1\n4:1' "$(awk_hits_for "$src" 1)"
+}
+
+function test_a_command_of_a_multi_line_substitution_covers_only_itself() {
+  local src="$WORK/cmdsub_child.sh"
+  printf '%s\n' 'x=$(' '  compute_a' '  compute_b' ') || exit 1' >"$src"
+
+  assert_same "2:1" "$(hits_for "$src" 2)"
+  assert_same "2:1" "$(awk_hits_for "$src" 2)"
+}
+
+# Bash reports x=$( ... ) at its end, where often only a ")" stands, which does not count.
+# @data_provider provide_ends
+function test_the_end_of_a_substitution_covers_its_start() {
+  local src="$WORK/cmdsub_end.sh"
+  printf '%s\n' 'x=$(' '  y=$(' '    compute' '  )' ')' 'echo done' >"$src"
+
+  assert_same "$2" "$(hits_for "$src" "$1")"
+  assert_same "$2" "$(awk_hits_for "$src" "$1")"
+}
+
+function provide_ends() {
+  bashunit::data_set 5 $'1:1\n5:1'
+  bashunit::data_set 4 $'2:1\n4:1'
 }
 
 function test_a_quoted_command_substitution_does_not_cover_skipped_commands() {

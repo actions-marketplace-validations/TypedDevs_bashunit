@@ -1,9 +1,7 @@
 #!/usr/bin/env bash
 
-# Appends `line` to .env, leaves the file alone when it already holds it, and
-# comments an older, different `KEY=` out first. Commenting the line out and
-# appending an identical one made every re-init add a dead line, so a third
-# run left three (#1175); -Fx so a dot in the path is compared literally.
+# Keep identical env entries, comment differing KEY entries before appending,
+# and use -Fx so dots in paths compare literally.
 function bashunit::init::write_env_line() {
   local env_file=".env"
   local line=$1
@@ -24,6 +22,8 @@ function bashunit::init::write_env_line() {
       sed -i -e "s/^$key=/#&/" "$env_file"
     fi
   fi
+  # The last line of the file can have no line end.
+  [ -z "$(tail -c 1 "$env_file")" ] || echo >>"$env_file"
   printf '%s\n' "$line" >>"$env_file"
   echo "> Updated $env_file"
 }
@@ -36,7 +36,7 @@ function bashunit::init::project() {
   if [ ! -f "$bootstrap_file" ]; then
     cat >"$bootstrap_file" <<'SH'
 #!/usr/bin/env bash
-set -euo pipefail
+set -eu
 # Place your common test setup here
 SH
     chmod +x "$bootstrap_file"
@@ -67,8 +67,8 @@ jobs:
   tests:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: TypedDevs/bashunit@v0
+      - uses: actions/checkout@v6
+      - uses: TypedDevs/bashunit@v${BASHUNIT_VERSION%%.*}
 SH
     case "$tests_dir" in
     *[[:space:]]*)
@@ -109,4 +109,5 @@ SH
   fi
 
   echo "> bashunit initialized in $tests_dir"
+  printf '> Run the tests: %q\n' "$_BASHUNIT_COMMAND"
 }

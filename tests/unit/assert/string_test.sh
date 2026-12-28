@@ -67,10 +67,9 @@ function test_assert_contains_ignore_case_folds_ascii_on_either_implementation()
 }
 
 function test_unsuccessful_assert_contains_ignore_case() {
-  local expected
-  expected="$(bashunit::console_results::print_failed_test \
-    "Unsuccessful assert contains ignore case" "GNU/LINUX" "to contain" "Unix")"
-  assert_same "$expected" "$(assert_contains_ignore_case "Unix" "GNU/LINUX")"
+  assert_same "$(bashunit::console_results::print_failed_test \
+    "Unsuccessful assert contains ignore case" "GNU/LINUX" "to contain" "Unix")" \
+    "$(assert_contains_ignore_case "Unix" "GNU/LINUX")"
 }
 
 function test_successful_assert_contains() {
@@ -88,10 +87,9 @@ function test_successful_assert_not_contains() {
 }
 
 function test_unsuccessful_assert_not_contains() {
-  local expected
-  expected="$(bashunit::console_results::print_failed_test \
-    "Unsuccessful assert not contains" "GNU/Linux" "to not contain" "Linux")"
-  assert_same "$expected" "$(assert_not_contains "Linux" "GNU/Linux")"
+  assert_same "$(bashunit::console_results::print_failed_test \
+    "Unsuccessful assert not contains" "GNU/Linux" "to not contain" "Linux")" \
+    "$(assert_not_contains "Linux" "GNU/Linux")"
 }
 
 function test_successful_assert_matches() {
@@ -118,16 +116,15 @@ function test_unsuccessful_assert_not_matches_with_leading_dash_pattern() {
 }
 
 function test_regex_assertions_fail_when_the_pattern_is_invalid() {
-  local assertion output relation
+  local assertion relation
   for assertion in assert_matches assert_not_matches; do
     relation="to match"
     if [ "$assertion" = assert_not_matches ]; then
       relation="to not match"
     fi
-    output="$("$assertion" '[' text 2>&1)"
     assert_same \
       "$(bashunit::console_results::print_failed_test \
-        "Regex assertions fail when the pattern is invalid" "text" "$relation" '[')" "$output"
+        "Regex assertions fail when the pattern is invalid" "text" "$relation" '[')" "$("$assertion" '[' text 2>&1)"
   done
 }
 
@@ -153,6 +150,49 @@ function test_unsuccessful_assert_not_matches_with_cross_line_leading_dash_patte
     "$(assert_not_matches "-5 -6" $'-5\n-6' 2>&1)"
 }
 
+# For grep, a pattern with two lines is two patterns, so one of them was enough.
+function test_a_pattern_with_several_lines_matches_as_a_whole() {
+  assert_matches $'^one\nt.o$' $'one\ntwo'
+  assert_not_matches $'one\nthree' $'one\ntwo'
+  assert_assertion_fails_with "to match" assert_matches $'one\nthree' $'one\ntwo'
+  assert_assertion_fails_with "to match" assert_matches $'three\n' "one"
+  assert_assertion_fails_with "to not match" assert_not_matches $'one\ntwo' $'one\ntwo'
+}
+
+function test_each_line_of_a_pattern_can_have_anchors() {
+  assert_matches $'^one$\n^two$' $'one\ntwo'
+  assert_matches $'one$\ntwo' $'zero one\ntwo'
+  assert_matches $'^two$\n^three$' $'one\ntwo\nthree\nfour'
+  assert_matches $'^$\n^$' $'one\n\n\ntwo'
+  assert_matches $'^costs 5\\$\n^each$' $'costs 5$\neach'
+  assert_matches $'^C:\\\\$\n^D:\\\\$' $'C:\\\nD:\\'
+  assert_not_matches $'^one$\n^two$' $'one\nthree'
+  assert_not_matches $'^one$\n^two$' $'one\ntwo more'
+  assert_not_matches $'one\ntwo' 'one two'
+  assert_not_matches $'^costs 5\\$\n^each$' $'costs 5\neach'
+  assert_not_matches $'^C:\\\\$\n^D:' $'C:\\x\nD:'
+}
+
+function test_a_line_end_is_a_space_for_a_pattern() {
+  assert_matches 'one[[:space:]]two' $'one\ntwo\nthree'
+  assert_matches $'one[[:space:]]two\nthree' $'one\ntwo\nthree'
+}
+
+# In a language with UTF-8, some greps find nothing in a line with another byte, such as an
+# accent in Latin-1, and the tr of macOS stops there.
+function test_a_text_with_other_bytes_is_searched() {
+  local LC_ALL=${LC_ALL:-}
+  if bashunit::check_os::is_macos; then LC_ALL=en_US.UTF-8; fi
+
+  assert_matches 'ERROR$' $'caf\351 ERROR'
+  assert_matches 'ERROR two' $'caf\351 ERROR\ntwo'
+  assert_matches $'ERROR\ntwo' $'caf\351 ERROR\ntwo'
+  assert_not_matches $'ERROR\nthree' $'caf\351 ERROR\ntwo'
+  assert_assertion_fails_with "to not match" assert_not_matches ERROR $'caf\351 ERROR'
+  assert_string_matches_format 'caf%s ERROR' $'caf\351 ERROR'
+  assert_string_matches_format $'%s ERROR\n%d' $'caf\351 ERROR\n2'
+}
+
 function test_unsuccessful_assert_matches() {
   assert_same \
     "$(bashunit::console_results::print_failed_test "Unsuccessful assert matches" "GNU/Linux" "to match" ".*Pinux*")" \
@@ -164,10 +204,9 @@ function test_successful_assert_not_matches() {
 }
 
 function test_unsuccessful_assert_not_matches() {
-  local expected
-  expected="$(bashunit::console_results::print_failed_test \
-    "Unsuccessful assert not matches" "GNU/Linux" "to not match" ".*Linu*")"
-  assert_same "$expected" "$(assert_not_matches ".*Linu*" "GNU/Linux")"
+  assert_same "$(bashunit::console_results::print_failed_test \
+    "Unsuccessful assert not matches" "GNU/Linux" "to not match" ".*Linu*")" \
+    "$(assert_not_matches ".*Linu*" "GNU/Linux")"
 }
 
 function test_successful_assert_string_starts_with() {
@@ -235,6 +274,27 @@ function test_assert_string_ends_with_ignores_trailing_newlines_in_haystack() {
   assert_empty "$(assert_string_ends_with "bar" "foobar"$'\n\n\n')"
 }
 
+function test_a_newline_at_the_end_is_found_when_it_is_part_of_the_text_to_find() {
+  assert_empty "$(assert_contains $'bar\n' $'foobar\n')"
+  assert_empty "$(assert_contains $'\nbar\n' $'foo\nbar\n\n')"
+  assert_empty "$(assert_contains $'bar\nbaz\n' "foobar" $'baz\n')"
+  assert_empty "$(assert_string_ends_with $'bar\n' $'foobar\n')"
+  assert_empty "$(assert_string_starts_with $'foo\n' $'foo\n')"
+}
+
+function test_a_newline_at_the_end_fails_the_opposite_assertions() {
+  assert_not_empty "$(assert_not_contains $'bar\n' $'foobar\n')"
+  assert_not_empty "$(assert_not_contains $'\n' $'foobar\n')"
+  assert_not_empty "$(assert_string_not_ends_with $'bar\n' $'foobar\n')"
+  assert_not_empty "$(assert_string_not_starts_with $'foo\n' $'foo\n')"
+}
+
+function test_a_newline_at_the_end_that_is_not_there_is_not_found() {
+  assert_not_empty "$(assert_contains $'bar\n' "foobar")"
+  assert_not_empty "$(assert_string_ends_with $'bar\n\n' $'foobar\n')"
+  assert_empty "$(assert_not_contains $'bar\n' "foobar")"
+}
+
 function test_assert_contains_preserves_internal_newlines_in_haystack() {
   assert_empty "$(assert_contains "b" "a"$'\n'"b"$'\n'"c")"
 }
@@ -299,6 +359,19 @@ function test_unsuccessful_assert_string_matches_format() {
       "Unsuccessful assert string matches format" \
       "hello world" "to match format" "%d items")" \
     "$(assert_string_matches_format "%d items" "hello world")"
+}
+
+# grep compares line by line, so one line that matches was enough.
+function test_a_format_matches_a_text_with_several_lines_as_a_whole() {
+  assert_string_matches_format $'total: %d\nfailed: %d' $'total: 3\nfailed: 9'
+  assert_string_matches_format 'a%sb' $'a\nb'
+  assert_string_matches_format '' ''
+  assert_string_not_matches_format 'total: %d' $'total: 3\nerror'
+  assert_assertion_fails_with "to match format" assert_string_matches_format 'total: %d' $'total: 3\nerror'
+  assert_assertion_fails_with "to match format" \
+    assert_string_matches_format $'total: %d\nfailed: 0' $'total: 3\nfailed: 9'
+  assert_assertion_fails_with "to not match format" \
+    assert_string_not_matches_format $'a%db\nc' $'a1b\nc'
 }
 
 function test_successful_assert_string_not_matches_format() {

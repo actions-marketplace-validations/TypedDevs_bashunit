@@ -18,8 +18,8 @@ _BASHUNIT_SPY_REGISTERED_OUT=false
 function bashunit::spy::times_to_slot() {
   local command="$1"
   local variable
-  bashunit::helper::normalize_variable_name_to_slot "$command"
-  variable=$_BASHUNIT_HELPER_VARNAME_OUT
+  bashunit::doubles::variable_to_slot "$command"
+  variable=$_BASHUNIT_DOUBLES_VARIABLE_OUT
   local file_var="_BASHUNIT_SPY_${variable}_TIMES_FILE"
   _BASHUNIT_SPY_TIMES_OUT=0
   _BASHUNIT_SPY_REGISTERED_OUT=false
@@ -39,37 +39,63 @@ function bashunit::spy::times_to_slot() {
 }
 
 _BASHUNIT_SPY_CALL_OUT=""
+_BASHUNIT_SPY_CALL_ARGS_OUT=""
 _BASHUNIT_SPY_CALL_TOTAL_OUT=0
 _BASHUNIT_SPY_RAW_OUT=""
 
+# Undoes the escapes of record_call. It splits the text at them, because on Bash 3
+# replacing them in a long text takes minutes.
 function bashunit::spy::decode_raw_to_slot() {
   _BASHUNIT_SPY_RAW_OUT=$1
-  _BASHUNIT_SPY_RAW_OUT=${_BASHUNIT_SPY_RAW_OUT//[%]0A/$'\n'}
-  _BASHUNIT_SPY_RAW_OUT=${_BASHUNIT_SPY_RAW_OUT//[%]1E/$'\x1e'}
-  _BASHUNIT_SPY_RAW_OUT=${_BASHUNIT_SPY_RAW_OUT//[%]25/%}
+  case "$1" in
+  *%*) ;;
+  *) return 0 ;;
+  esac
+
+  [ "$_BASHUNIT_BASH_READ_JOINS_LINES" = false ] || local LC_ALL=C
+  local part count=0 parts
+  parts=()
+  while IFS= read -r -d % part; do
+    if [ "$count" -gt 0 ]; then
+      case "$part" in
+      0A*) part=$'\n'"${part#0A}" ;;
+      1E*) part=$'\x1e'"${part#1E}" ;;
+      25*) part="%${part#25}" ;;
+      esac
+    fi
+    parts[count]=$part
+    count=$((count + 1))
+  done <<EOF
+$1%
+EOF
+  local IFS=
+  _BASHUNIT_SPY_RAW_OUT="${parts[*]}"
 }
 
 
-# Reads the params file $1 in a single pass: the recorded line for call $2 (the
-# last one when $2 is empty) lands in _BASHUNIT_SPY_CALL_OUT, the number of
-# recorded calls in _BASHUNIT_SPY_CALL_TOTAL_OUT. Both are needed together,
-# because the failure message names which call it compared.
+# Reads the params file $1 in a single pass: the two forms recorded for call $2
+# (the last one when $2 is empty) land in _BASHUNIT_SPY_CALL_OUT and
+# _BASHUNIT_SPY_CALL_ARGS_OUT, the number of recorded calls in
+# _BASHUNIT_SPY_CALL_TOTAL_OUT. They are needed together, because the failure
+# message names which call it compared.
 # Arguments: $1 - params file, $2 - call index (optional)
 function bashunit::spy::read_call_to_slots() {
   local file=$1
   local index=${2:-}
   _BASHUNIT_SPY_CALL_OUT=""
+  _BASHUNIT_SPY_CALL_ARGS_OUT=""
   _BASHUNIT_SPY_CALL_TOTAL_OUT=0
 
   if [ -z "$file" ] || [ ! -f "$file" ]; then
     return
   fi
 
-  local current
-  while IFS= read -r current; do
+  local raw args
+  while IFS=$'\x1e' read -r raw args; do
     _BASHUNIT_SPY_CALL_TOTAL_OUT=$((_BASHUNIT_SPY_CALL_TOTAL_OUT + 1))
     if [ -z "$index" ] || [ "$_BASHUNIT_SPY_CALL_TOTAL_OUT" = "$index" ]; then
-      _BASHUNIT_SPY_CALL_OUT=$current
+      _BASHUNIT_SPY_CALL_OUT=$raw
+      _BASHUNIT_SPY_CALL_ARGS_OUT=$args
     fi
   done <"$file"
 }
@@ -88,6 +114,7 @@ function bashunit::spy::compared_call() {
 }
 
 _BASHUNIT_SPY_CALL_LOG_MAX=10
+_BASHUNIT_SPY_CALL_LOG_WIDTH=500
 _BASHUNIT_SPY_CALL_LOG_OUT=""
 
 
@@ -103,8 +130,8 @@ function bashunit::spy::call_log_to_slot() {
   _BASHUNIT_SPY_CALL_LOG_OUT=""
 
   local variable
-  bashunit::helper::normalize_variable_name_to_slot "$command"
-  variable=$_BASHUNIT_HELPER_VARNAME_OUT
+  bashunit::doubles::variable_to_slot "$command"
+  variable=$_BASHUNIT_DOUBLES_VARIABLE_OUT
   local file_var="_BASHUNIT_SPY_${variable}_PARAMS_FILE"
   if [ -z "${!file_var-}" ] || [ ! -f "${!file_var}" ]; then
     return
@@ -113,18 +140,21 @@ function bashunit::spy::call_log_to_slot() {
   local entries=""
   local total=0
   local shown=0
-  local line value
-  while IFS= read -r line; do
+  local raw args value
+  while IFS=$'\x1e' read -r raw args; do
     total=$((total + 1))
     if [ "$shown" -lt "$_BASHUNIT_SPY_CALL_LOG_MAX" ]; then
       if [ "$field" = args ]; then
-        value=${line#*$'\x1e'}
-        value=${value//$'\x1f'/ }
+        value=${args//$'\x1f'/ }
       else
-        value=${line%%$'\x1e'*}
-        bashunit::spy::decode_raw_to_slot "$value"
+        bashunit::spy::decode_raw_to_slot "$raw"
         value=$_BASHUNIT_SPY_RAW_OUT
       fi
+      if [ "${#value}" -gt "$_BASHUNIT_SPY_CALL_LOG_WIDTH" ]; then
+        bashunit::str::cut_to_slot "$value" "$_BASHUNIT_SPY_CALL_LOG_WIDTH"
+        value="$_BASHUNIT_STR_CUT_OUT (${#value} characters)"
+      fi
+      value=${value//$'\n'/$'\n'         }
       entries="$entries
       ${_BASHUNIT_COLOR_FAINT}${total}:${_BASHUNIT_COLOR_DEFAULT} ${value}"
       shown=$((shown + 1))
@@ -147,14 +177,37 @@ ${_BASHUNIT_COLOR_DEFAULT}${entries}"
 }
 
 
+# Fails the calling assertion because of how often the spy was called, and lists the calls.
+# Arguments: $1 - label (empty for the test), $2 - command, $3 - what was expected,
+#            $4 - number of calls
+function bashunit::spy::fail_with_count() {
+  local calls="called $4 times"
+  case "$4" in
+  0) calls="never called" ;;
+  1) calls="called once" ;;
+  esac
+  bashunit::spy::call_log_to_slot "$2"
+  bashunit::assert::fail_with "$1" "$2" "$3, but it was $calls" \
+    "$_BASHUNIT_CONSOLE_NO_ACTUAL" "" "" "$_BASHUNIT_SPY_CALL_LOG_OUT"
+}
+
+# Fails the calling assertion about the arguments of a call that never came.
+# Arguments: $1 - command, $2 - the expected arguments
+function bashunit::spy::fail_never_called_with() {
+  local expected=${2%%$'\n'*}
+  [ "$expected" = "$2" ] || expected="${expected}…"
+  bashunit::str::cut_to_slot "$expected" 80
+  bashunit::spy::fail_with_count "" "$1" \
+    "to have been called${expected:+ with '$_BASHUNIT_STR_CUT_OUT'}" 0
+}
+
 # Fails the calling assertion because $1 is not a registered spy. Reporting
 # "never called" for a name that was never spied — a typo, or a spy that was
 # unmocked — makes the assertion vacuous while still printing green.
-# Arguments: $1 - command, $2 - test label
+# Arguments: $1 - command, $2 - label (optional)
 function bashunit::spy::fail_unregistered() {
-  bashunit::state::add_assertions_failed
-  bashunit::console_results::print_failed_test "$2" "$1" \
-    "was never registered as a spy; call it first with" "bashunit::spy $1"
+  bashunit::assert::fail_with "${2:-}" "$1" \
+    "to be a spy; create it first with" "bashunit::spy $1"
 }
 
 _BASHUNIT_SPY_SERIALIZED_OUT=""
@@ -186,15 +239,28 @@ function bashunit::doubles::record_call() {
   shift 2
 
   local raw="$*"
-  raw=${raw//[%]/%25}
-  raw=${raw//$'\n'/%0A}
-  raw=${raw//$'\x1e'/%1E}
   local serialized=""
   local arg
   for arg in "$@"; do
     serialized="$serialized$(builtin printf '%q' "$arg")"$'\x1f'
   done
   serialized=${serialized%$'\x1f'}
+  case "$raw" in
+  *%* | *$'\n'* | *$'\x1e'*)
+    # Line by line, because on Bash 3 replacing in a long text takes minutes.
+    [ "$_BASHUNIT_BASH_READ_JOINS_LINES" = false ] || local LC_ALL=C
+    local line lines
+    lines=()
+    while IFS= read -r line; do
+      line=${line//[%]/%25}
+      lines[${#lines[@]}]="${lines[0]+%0A}${line//$'\x1e'/%1E}"
+    done <<EOF
+$raw
+EOF
+    local IFS=
+    raw="${lines[*]}"
+    ;;
+  esac
   builtin printf '%s\x1e%s\n' "$raw" "$serialized" >>"$params_file"
 
   local count=""
@@ -213,8 +279,8 @@ function bashunit::spy() {
   fi
 
   local variable
-  bashunit::helper::normalize_variable_name_to_slot "$command"
-  variable=$_BASHUNIT_HELPER_VARNAME_OUT
+  bashunit::doubles::variable_to_slot "$command"
+  variable=$_BASHUNIT_DOUBLES_VARIABLE_OUT
 
   local times_file params_file
   local test_id="${BASHUNIT_CURRENT_TEST_ID:-global}"
@@ -235,7 +301,9 @@ function bashunit::spy() {
   fi
 
   bashunit::doubles::save_original "$command"
+  bashunit::doubles::internal_call_guard_to_slot "$command"
   eval "function $command() {
+    $_BASHUNIT_DOUBLES_GUARD_OUT
     bashunit::doubles::record_call '$params_file' '$times_file' \"\$@\"
     $body_suffix
   }"
@@ -246,6 +314,6 @@ function bashunit::spy() {
   # never heard of.
   export -f bashunit::doubles::record_call
 
-  _BASHUNIT_MOCKED_FUNCTIONS[${#_BASHUNIT_MOCKED_FUNCTIONS[@]}]="$command"
+  _BASHUNIT_MOCKED_FUNCTIONS=("${_BASHUNIT_MOCKED_FUNCTIONS[@]+"${_BASHUNIT_MOCKED_FUNCTIONS[@]}"}" "$command")
 }
 

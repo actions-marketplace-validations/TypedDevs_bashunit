@@ -3,7 +3,7 @@
 _BASHUNIT_STR_STRIPPED_OUT=""
 
 # Fork-free random alphanumeric string. Lives in this leaf module (not globals.sh)
-# because env.sh calls it at source time to build the run-unique scratch paths:
+# because scratch.sh calls it at source time to build the run-unique scratch paths:
 # a helper used by the lowest layer must not sit above it.
 function bashunit::random_str() {
   local length=${1:-6}
@@ -14,6 +14,20 @@ function bashunit::random_str() {
     str="$str${chars:RANDOM%${#chars}:1}"
   done
   echo "$str"
+}
+
+_BASHUNIT_STR_TRIMMED_OUT=""
+
+# Writes $1 without the newlines at its end into the slot. Asked with `case`: on
+# Bash 3 the expansion takes seconds for a long text that does not end with one.
+function bashunit::str::trim_newlines_to_slot() {
+  _BASHUNIT_STR_TRIMMED_OUT=$1
+  while :; do
+    case "$_BASHUNIT_STR_TRIMMED_OUT" in
+    *$'\n') _BASHUNIT_STR_TRIMMED_OUT=${_BASHUNIT_STR_TRIMMED_OUT%$'\n'} ;;
+    *) return 0 ;;
+    esac
+  done
 }
 
 _BASHUNIT_STR_LPAD_OUT=""
@@ -49,71 +63,155 @@ fi
 # per-call command-substitution fork. See bash-style.md (return-slot pattern).
 function bashunit::str::strip_ansi_to_slot() {
   local input="$1"
-  # Fast path: plain text with no backslash (echo -e no-op) and no control
-  # bytes (nothing for sed to strip) passes through unchanged, zero forks.
+  # Fast path: plain text without control bytes passes through unchanged, zero forks.
   case "$input" in
-  *\\* | *[[:cntrl:]]*) ;;
+  *[[:cntrl:]]*) ;;
   *)
     _BASHUNIT_STR_STRIPPED_OUT=$input
     return
     ;;
   esac
-  # Pure-bash path for short strings without backslashes: display lines (e.g.
-  # the per-test "✓ Passed … 3ms" alignment on systems whose clock is fork-free)
-  # land here, so a colored line does not cost a sed fork per test. Strip
-  # CSI sequences segment-wise, then sweep remaining control bytes; the size
-  # guard avoids bash's quadratic pattern-substitution on large captures and
-  # `*\\*` still defers to `echo -e` semantics below.
-  case "$input" in
-  *\\*) ;;
-  *)
-    if [ "${#input}" -le 1024 ]; then
-      local out="" rest="$input" params
-      while :; do
-        case "$rest" in
-        *$'\x1b'\[*)
-          out="$out${rest%%$'\x1b'\[*}"
-          rest="${rest#*$'\x1b'\[}"
-          params=""
-          while :; do
-            case "$rest" in
-            [0-9\;]*)
-              params="$params${rest%"${rest#?}"}"
-              rest="${rest#?}"
-              ;;
-            *) break ;;
-            esac
-          done
+  # Pure-bash path for short strings: display lines (e.g. the per-test
+  # "✓ Passed … 3ms" alignment on systems whose clock is fork-free) land here, so
+  # a colored line does not cost a sed fork per test. Strip CSI sequences
+  # segment-wise, then sweep remaining control bytes; the size guard avoids
+  # bash's quadratic pattern-substitution on large captures.
+  if [ "${#input}" -le 1024 ]; then
+    local out="" rest="$input" params
+    while :; do
+      case "$rest" in
+      *$'\x1b'\[*)
+        out="$out${rest%%$'\x1b'\[*}"
+        rest="${rest#*$'\x1b'\[}"
+        params=""
+        while :; do
           case "$rest" in
-          # Same finals sed strips; anything else keeps its printable residue
-          # (the ESC itself falls to the control-byte sweep, exactly like sed).
-          m* | K*) rest="${rest#?}" ;;
-          *) out="${out}[${params}" ;;
+          [0-9\;]*)
+            params="$params${rest%"${rest#?}"}"
+            rest="${rest#?}"
+            ;;
+          *) break ;;
           esac
-          ;;
-        *)
-          out="$out$rest"
-          break
-          ;;
+        done
+        case "$rest" in
+        # Same finals sed strips; anything else keeps its printable residue
+        # (the ESC itself falls to the control-byte sweep, exactly like sed).
+        m* | K*) rest="${rest#?}" ;;
+        *) out="${out}[${params}" ;;
         esac
-      done
-      _BASHUNIT_STR_STRIPPED_OUT=${out//[[:cntrl:]]/}
-      return
-    fi
-    ;;
-  esac
-  # `printf '%s'`, never `echo -e`: this normalizes ANSI and control bytes for
-  # the comparison, and interpreting backslash escapes on the way made
-  # assert_equals read `C:\` and `C:\\` as the same value, and a literal
-  # `\t` as a real tab (#1108). Normalizing must not rewrite what it compares.
-  _BASHUNIT_STR_STRIPPED_OUT=$(printf '%s' "$input" | sed -E 's/\x1B\[[0-9;]*[mK]//g; s/[[:cntrl:]]//g')
+        ;;
+      *)
+        out="$out$rest"
+        break
+        ;;
+      esac
+    done
+    _BASHUNIT_STR_STRIPPED_OUT=${out//[[:cntrl:]]/}
+    return
+  fi
+  # sed reads lines, so a long text keeps its newlines.
+  _BASHUNIT_STR_STRIPPED_OUT=$(printf '%s' "$input" |
+    bashunit::str::edit_bytes $'s/\x1b\\[[0-9;]*[mK]//g; s/[[:cntrl:]]//g')
 }
 
-# Strip ANSI escape codes and control characters, echoing the result.
-# Thin wrapper over the return-slot variant for callers that want stdout.
-function bashunit::str::strip_ansi() {
-  bashunit::str::strip_ansi_to_slot "$1"
-  echo "$_BASHUNIT_STR_STRIPPED_OUT"
+# The same, but a short text keeps its lines as well, for people to read. Newlines at both
+# ends are cut.
+function bashunit::str::strip_ansi_lines_to_slot() {
+  local rest=$1 lines=""
+  while [ "${#rest}" -le 1024 ]; do
+    case "$rest" in *$'\n'*) ;; *) break ;; esac
+    bashunit::str::strip_ansi_to_slot "${rest%%$'\n'*}"
+    [ -z "$lines$_BASHUNIT_STR_STRIPPED_OUT" ] || lines="$lines$_BASHUNIT_STR_STRIPPED_OUT"$'\n'
+    rest=${rest#*$'\n'}
+  done
+  bashunit::str::strip_ansi_to_slot "$rest"
+  bashunit::str::trim_newlines_to_slot "$lines$_BASHUNIT_STR_STRIPPED_OUT"
+  _BASHUNIT_STR_STRIPPED_OUT=$_BASHUNIT_STR_TRIMMED_OUT
+}
+
+# Runs sed for a text of the user. In the C locale: in another one, the sed of macOS stops at
+# a byte that is no character, and two texts that differ are both empty.
+# Arguments: $1 - the commands
+function bashunit::str::edit_bytes() {
+  bashunit::dependencies::run env LC_ALL=C sed -E "$1"
+}
+
+# Prints a text as one word for the shell. Before Bash 4.3, %q does not quote a tilde, and the
+# text becomes the home folder.
+function bashunit::str::print_quoted() {
+  # Nor does it print anything for an empty text on Bash 3.0.
+  [ -n "$1" ] || { printf "''"; return 0; }
+  local rest=$1
+  if [ "$((BASH_VERSINFO[0] * 100 + BASH_VERSINFO[1]))" -lt 403 ]; then
+    # With a control character, the whole text is in quotes.
+    case "$1" in
+    *[[:cntrl:]]*) ;;
+    *)
+      while :; do
+        case "$rest" in *'~'*) ;; *) break ;; esac
+        case "$rest" in '~'*) ;; *) printf '%q' "${rest%%'~'*}" ;; esac
+        printf '\\~'
+        rest=${rest#*'~'}
+      done
+      [ -n "$rest" ] || return 0
+      ;;
+    esac
+  fi
+  printf '%q' "$rest"
+}
+
+_BASHUNIT_STR_WORD_OUT=""
+
+# Writes a text as one word for the shell into the slot, for people to read. Bash 3.2 breaks
+# letters outside ASCII into bytes with %q, although the shell needs no quotes for them.
+function bashunit::str::word_to_slot() {
+  case "$1" in
+  '' | *[[:space:][:cntrl:]\"\'\\\$\`\&\|\;\(\)\<\>\*\?\[\]\{\}~#!^]*)
+    _BASHUNIT_STR_WORD_OUT=$(printf '%q' "$1")
+    ;;
+  *) _BASHUNIT_STR_WORD_OUT=$1 ;;
+  esac
+}
+
+_BASHUNIT_STR_CUT_OUT=""
+# The first byte of a letter with two, three and four bytes, and the ones that follow.
+# Not in the function: `declare -f` prints them as text that the awk of macOS refuses.
+_BASHUNIT_STR_TWO_BYTES=$'\300-\337'
+_BASHUNIT_STR_THREE_BYTES=$'\340-\357'
+_BASHUNIT_STR_FOUR_BYTES=$'\360-\367'
+_BASHUNIT_STR_NEXT_BYTES=$'\200-\277'
+
+# Cuts a text that is longer than a width and ends it with "…". A text that fits stays
+# as it is, others lose their colors, because the end of these is cut off as well.
+# Arguments: $1 - text, $2 - width
+function bashunit::str::cut_to_slot() {
+  _BASHUNIT_STR_CUT_OUT=$1
+  local text=$1 letter=$'\303\251'
+  case "$text" in
+  *$'\033'*)
+    bashunit::str::strip_ansi_to_slot "$text"
+    text=$_BASHUNIT_STR_STRIPPED_OUT
+    ;;
+  esac
+  # Not by its length: Bash 3.0 can count bytes and still cut whole letters.
+  local start=${text:0:$2}
+  [ "$start" != "$text" ] || return 0
+
+  # Without a UTF-8 locale, Bash cuts between bytes. Drop a letter that lost some.
+  if [ "${letter:0:1}" != "$letter" ]; then
+    local rest=$start following=0
+    while :; do
+      case "$rest" in
+      *[$_BASHUNIT_STR_NEXT_BYTES]) rest=${rest%?} following=$((following + 1)) ;;
+      *) break ;;
+      esac
+    done
+    case "$following$rest" in
+    1*[$_BASHUNIT_STR_TWO_BYTES] | 2*[$_BASHUNIT_STR_THREE_BYTES] | 3*[$_BASHUNIT_STR_FOUR_BYTES]) ;;
+    *[$_BASHUNIT_STR_TWO_BYTES$_BASHUNIT_STR_THREE_BYTES$_BASHUNIT_STR_FOUR_BYTES]) start=${rest%?} ;;
+    esac
+  fi
+  _BASHUNIT_STR_CUT_OUT="${start}…"
 }
 
 # A run of spaces, doubled on demand. Padding is a slice of it, because the
@@ -122,14 +220,8 @@ function bashunit::str::strip_ansi() {
 _BASHUNIT_STR_SPACES="        "
 _BASHUNIT_STR_RPAD_OUT=""
 
-##
-# Return-slot variant of rpad: writes the padded line into
-# _BASHUNIT_STR_RPAD_OUT, without the trailing newline `$( )` used to strip.
-#
-# This runs once per passing test wherever per-test timing is on, and the
-# function was already fork-free inside -- the capture subshell around it was
-# the entire cost (#1348).
-##
+# Write padding to _BASHUNIT_STR_RPAD_OUT without a newline. Timed passing
+# tests use this slot to avoid a capture subshell per result line.
 function bashunit::str::rpad_to_slot() {
   local left_text="$1"
   local right_word="$2"
@@ -204,13 +296,6 @@ function bashunit::str::rpad_to_slot() {
   _BASHUNIT_STR_RPAD_OUT="${result_left_text}${_BASHUNIT_STR_SPACES:0:$remaining_space} $right_word"
 }
 
-# Pads and echoes the result. Thin wrapper over the return-slot variant, the
-# same shape strip_ansi has over strip_ansi_to_slot.
-function bashunit::str::rpad() {
-  bashunit::str::rpad_to_slot "$@"
-  echo "$_BASHUNIT_STR_RPAD_OUT"
-}
-
 ##
 # Escapes $1 for HTML: &, <, > and ". Multi-line input keeps its lines.
 #
@@ -220,12 +305,12 @@ function bashunit::str::rpad() {
 #
 # awk, not ${var//&/&amp;}: a bare `&` in a bash replacement means "the matched
 # text" from 5.2 on while staying literal on 3.2, and no spelling is right
-# across the supported range (#1096). The same rule applies to gsub, hence the
+# across the supported range. The same rule applies to gsub, hence the
 # escaped \\& below.
 # Arguments: $1 - the text to escape
 ##
 function bashunit::str::html_escape() {
-  printf '%s' "$1" | awk '{
+  printf '%s' "$1" | "$AWK" '{
     gsub(/&/, "\\&amp;")
     gsub(/</, "\\&lt;")
     gsub(/>/, "\\&gt;")

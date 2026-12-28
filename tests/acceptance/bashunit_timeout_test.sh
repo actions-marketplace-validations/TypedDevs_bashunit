@@ -2,13 +2,13 @@
 set -euo pipefail
 
 function set_up_before_script() {
-  TEST_ENV_FILE="tests/acceptance/fixtures/.env.default"
   FIXTURE="tests/acceptance/fixtures/test_bashunit_timeout.sh"
+  BASHUNIT_BIN="$PWD/bashunit"
 }
 
 function test_bashunit_terminates_a_hanging_test_with_timeout() {
   local output
-  output="$(./bashunit --no-parallel --env "$TEST_ENV_FILE" --test-timeout 1 "$FIXTURE")" || true
+  output="$(run_bashunit --no-parallel --test-timeout 1 "$FIXTURE")" || true
 
   assert_contains "Test timed out after 1s" "$output"
 }
@@ -22,7 +22,7 @@ function test_bashunit_keeps_running_tests_after_a_timed_out_one() {
   # reported `2 failed` and the job went red (#1093). Five seconds against a
   # thirty-second sleep still proves both halves.
   local output
-  output="$(./bashunit --no-parallel --env "$TEST_ENV_FILE" --test-timeout 5 "$FIXTURE")" || true
+  output="$(run_bashunit --no-parallel --test-timeout 5 "$FIXTURE")" || true
 
   # The fast test still ran and passed and the run reached its summary instead
   # of hanging forever on the blocked test.
@@ -32,14 +32,14 @@ function test_bashunit_keeps_running_tests_after_a_timed_out_one() {
 
 function test_bashunit_returns_error_when_a_test_times_out() {
   assert_general_error \
-    "$(./bashunit --no-parallel --env "$TEST_ENV_FILE" --test-timeout 1 "$FIXTURE")"
+    "$(run_bashunit --no-parallel --test-timeout 1 "$FIXTURE")"
 }
 
 function test_bashunit_does_not_time_out_a_fast_test() {
   local fast_only=./tests/acceptance/fixtures/test_bashunit_when_a_test_passes.sh
 
   assert_successful_code \
-    "$(./bashunit --no-parallel --env "$TEST_ENV_FILE" --test-timeout 5 "$fast_only")"
+    "$(run_bashunit --no-parallel --test-timeout 5 "$fast_only")"
 }
 
 # A caller capturing a run's output waits for EOF on the pipe, which arrives
@@ -62,18 +62,15 @@ function test_body_in_flight_when_the_run_is_killed() {
 }
 TEST
 
-  local start=0
-  local end=0
-  local output=""
+  local output="" seconds=0
 
-  start=$(date +%s)
   output=$(
     # Stand-ins for the two dups of stdout the runner hands a test body, which a
     # nested run inherits for real. Pointing them at this capture is what makes
     # a leak observable: what the killed run must not leave behind is a process
     # holding this pipe, on FD 1 or on any descriptor it was handed.
     exec 3>&1 5>&1
-    ./bashunit --no-parallel --env "$TEST_ENV_FILE" --test-timeout 15 "$workdir" &
+    ./bashunit --no-parallel --env "$TEST_ENV_FILE" --test-timeout 30 "$workdir" &
     run_pid=$!
     waited=0
     while [ ! -f "$probe" ] && [ "$waited" -lt 300 ]; do
@@ -81,16 +78,18 @@ TEST
       waited=$((waited + 1))
     done
     kill -9 "$run_pid" 2>/dev/null
+    # Not from the start of the run, which can take long on a busy machine.
+    date +%s >"$workdir/killed"
     wait "$run_pid" 2>/dev/null
   ) || true
-  end=$(date +%s)
+  seconds=$(($(date +%s) - $(cat "$workdir/killed")))
 
   # The floor is the body's own sleep, which legitimately keeps the run's
   # stdout: a still-running test body is indistinguishable from one about to
   # print. The ceiling only has to sit below the timeout budget, which is what a
   # leaked descriptor makes the caller wait out in full.
   assert_contains "Running" "$output"
-  assert_less_than 10 "$((end - start))"
+  assert_less_than 15 "$seconds"
 }
 
 # A timed-out test was killed without running tear_down, so whatever set_up had
@@ -112,7 +111,7 @@ function test_bashunit_runs_tear_down_for_a_timed_out_test() {
   } >"$fixture"
 
   local output
-  output="$(TIMEOUT_MARKER="$marker" ./bashunit --no-parallel --env "$TEST_ENV_FILE" \
+  output="$(TIMEOUT_MARKER="$marker" run_bashunit --no-parallel \
     --test-timeout 1 "$fixture")" || true
 
   assert_contains "Test timed out after 1s" "$output"
@@ -136,7 +135,7 @@ function test_bashunit_waits_for_a_slow_tear_down_of_a_timed_out_test() {
   } >"$fixture"
 
   local output
-  output="$(TIMEOUT_MARKER="$marker" ./bashunit --no-parallel --env "$TEST_ENV_FILE" \
+  output="$(TIMEOUT_MARKER="$marker" run_bashunit --no-parallel \
     --test-timeout 1 "$fixture")" || true
 
   assert_contains "Test timed out after 1s" "$output"
@@ -150,7 +149,7 @@ function _assert_timeout_teardown_survives_late_term() {
   events="$dir/events"
   marker="$dir/marker"
   cat >"$fixture" <<'TEST'
-function kill() {
+function bashunit::runner::signal() {
   if [ "$1" = -TERM ]; then
     case "${2:-}" in
     -*)
@@ -168,7 +167,7 @@ function kill() {
       ;;
     esac
   fi
-  builtin kill "$@"
+  builtin kill "$@" 2>/dev/null
 }
 function tear_down() {
   printf 'started\n' >>"$TIMEOUT_EVENTS"
@@ -186,8 +185,8 @@ function test_late_term_body_hangs() {
 TEST
 
   local output exit_code=0
-  output="$(TIMEOUT_EVENTS="$events" TIMEOUT_MARKER="$marker" ./bashunit "$@" \
-    --env "$TEST_ENV_FILE" --test-timeout 1 "$fixture")" || exit_code=$?
+  output="$(TIMEOUT_EVENTS="$events" TIMEOUT_MARKER="$marker" run_bashunit "$@" \
+    --test-timeout 1 "$fixture")" || exit_code=$?
 
   assert_same 1 "$exit_code"
   assert_contains "Test timed out after 1s" "$output"
@@ -219,11 +218,11 @@ function test_timeout_still_stops_a_hanging_teardown_after_the_grace() {
   fixture="$dir/hanging_test.sh"
   marker="$dir/marker"
   cat >"$fixture" <<'TEST'
-function kill() {
+function bashunit::runner::signal() {
   if [ "$1" = -KILL ]; then
     : >"$TIMEOUT_MARKER.killed"
   fi
-  builtin kill "$@"
+  builtin kill "$@" 2>/dev/null
 }
 function tear_down() {
   : >"$TIMEOUT_MARKER.started"
@@ -234,8 +233,8 @@ function test_hanging_teardown_body_hangs() { sleep 30; }
 TEST
 
   local output exit_code=0
-  output="$(TIMEOUT_MARKER="$marker" ./bashunit --no-parallel \
-    --env "$TEST_ENV_FILE" --test-timeout 1 "$fixture")" || exit_code=$?
+  output="$(TIMEOUT_MARKER="$marker" run_bashunit --no-parallel \
+    --test-timeout 1 "$fixture")" || exit_code=$?
 
   assert_same 1 "$exit_code"
   assert_contains "Test timed out after 1s" "$output"
@@ -277,11 +276,14 @@ function _assert_cancellation_stops_timeout_teardown() {
   # Parallel tests can inherit ignored SIGINT, so invoke its cleanup handler through USR1.
   cat >"$fixture" <<'TEST'
 trap 'bashunit::main::cleanup' USR1
-function pkill() {
+function bashunit::dependencies::run() {
   local body_pid
-  IFS= read -r body_pid <"$TIMEOUT_MARKER.body"
-  builtin kill -TERM -"$body_pid" 2>/dev/null || true
-  command pkill "$@"
+  if [ "$1" = pkill ]; then
+    IFS= read -r body_pid <"$TIMEOUT_MARKER.body"
+    builtin kill -TERM -"$body_pid" 2>/dev/null || true
+    : >"$TIMEOUT_MARKER.late_term"
+  fi
+  (exec "$@")
 }
 function tear_down() {
   sh -c 'printf "%s\n" "$PPID"' >"$TIMEOUT_MARKER.body"
@@ -336,6 +338,7 @@ TEST
     printf '%s\n' "$output"
   fi
   assert_file_exists "$marker.started"
+  assert_file_exists "$marker.late_term"
   assert_contains "Caught Ctrl-C, killing all child processes" "$output"
   assert_file_not_exists "$marker.forced"
   if [ "$hangs" = true ]; then
@@ -350,4 +353,101 @@ function test_cancellation_before_timeout_does_not_leave_cleanup_running() {
 
 function test_cancellation_keeps_the_timeout_cleanup_grace_bounded() {
   _assert_cancellation_stops_timeout_teardown 1 true
+}
+
+# One run with a test for each way to hang, all at the same time.
+function _run_hanging_tests() {
+  HANG_DIR="$(bashunit::temp_dir)"
+  cat >"$HANG_DIR/hang_test.sh" <<'EOF'
+function wait_for_server() {
+  sleep 21
+}
+function test_hang_in_the_body() {
+  echo "connecting"; printf "waiting"
+  assert_same a b
+  sleep 22
+}
+function test_hang_in_a_helper() {
+  wait_for_server
+}
+function test_hang_in_an_assertion() {
+  assert_exec "sleep 23"
+}
+function test_hang_in_one_of_two() {
+  true && sleep 24
+  sleep 24
+}
+function test_hang_over_two_lines() {
+  sleep \
+    25
+}
+function test_hang_in_a_script() {
+  source ./script.sh
+}
+function test_hang_with_mocks() {
+  bashunit::mock printf :
+  bashunit::mock cat :
+  sleep 26
+}
+function test_hang_in_a_subshell() {
+  (sleep 29)
+}
+function test_no_hang() { assert_same 1 1; }
+EOF
+  printf '%s\n' '' 'echo "from the script"' 'sleep 27' >"$HANG_DIR/script.sh"
+  printf '%s\n' 'function set_up() {' '  echo "waiting for the database"' '  sleep 28' '}' \
+    'function test_hang_in_set_up() { :; }' >"$HANG_DIR/set_up_test.sh"
+
+  HANG_STATUS=0
+  HANG_OUTPUT="$(cd "$HANG_DIR" && "$BASHUNIT_BIN" --skip-env-file --no-color --parallel --jobs 8 \
+    --test-timeout 2 hang_test.sh set_up_test.sh 2>&1)" || HANG_STATUS=$?
+}
+
+# Arguments: $1 - name of the test, $2 - command, $3 - place, $4 - its output, if any
+function _assert_hanging_test() {
+  local expected
+  expected="✗ Error: $1"$'\n'"    Test timed out after 2s${2:+, last command: '$2'}"$'\n'"    at $3"
+  [ -z "${4:-}" ] || expected="$expected"$'\n    Output:\n      '"$4"
+
+  assert_contains "$expected"$'\n' "$HANG_OUTPUT"
+}
+
+function test_a_timed_out_test_shows_where_it_was_and_what_it_printed() {
+  _run_hanging_tests
+
+  assert_same 1 "$HANG_STATUS"
+  assert_contains "Tests:      1 passed, 9 failed, 10 total" "$HANG_OUTPUT"
+  _assert_hanging_test "Hang in the body" "sleep 22" hang_test.sh:7 $'connecting\n      waiting'
+  assert_contains "✗ Failed: Hang in the body"$'\n'"    Expected 'a'" "$HANG_OUTPUT"
+  assert_contains $'|    Source:\n|    7: sleep 22\n' "$HANG_OUTPUT"
+  _assert_hanging_test "Hang in a helper" "sleep 21" hang_test.sh:2
+  _assert_hanging_test "Hang in an assertion" assert_exec hang_test.sh:13
+  # Without the line, it is the one where the test starts.
+  _assert_hanging_test "Hang in one of two" "sleep 24" hang_test.sh:15
+  _assert_hanging_test "Hang over two lines" "sleep 25" hang_test.sh:20
+  _assert_hanging_test "Hang in a script" "sleep 27" ./script.sh:3 "from the script"
+  _assert_hanging_test "Hang with mocks" "sleep 26" hang_test.sh:29
+  _assert_hanging_test "Hang in a subshell" "" hang_test.sh:31
+  assert_not_contains "Terminated" "$HANG_OUTPUT"
+  _assert_hanging_test "Hang in set up" "sleep 28" set_up_test.sh:3 "waiting for the database"
+}
+
+# Removing a prefix from a long text takes minutes in every Bash.
+function test_a_timed_out_test_with_a_long_output_does_not_block_the_run() {
+  local dir
+  dir="$(bashunit::temp_dir)"
+  # One command for all lines, because a slow machine has to end it within the time limit.
+  awk 'BEGIN { for (i = 0; i < 12000; i++) print "line " i " of a text with about seventy characters in every line" }' \
+    >"$dir/long.txt"
+  printf '%s\n' 'function test_long() {' "  cat '$dir/long.txt'" '  sleep 30' '}' >"$dir/long_test.sh"
+
+  measure_cpu _run_long_test "$dir/long_test.sh"
+
+  assert_contains "Test timed out after 3s" "$LONG_OUTPUT"
+  assert_contains "line 11999 " "$LONG_OUTPUT"
+  assert_less_than 30 "$CPU_SECONDS"
+}
+
+function _run_long_test() {
+  LONG_OUTPUT="$("$BASHUNIT_BIN" --skip-env-file --no-color --no-parallel --test-timeout 3 "$1" 2>&1)" || true
 }

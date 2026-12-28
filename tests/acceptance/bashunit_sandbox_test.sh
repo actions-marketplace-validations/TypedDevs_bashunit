@@ -4,7 +4,6 @@
 # means the test hits the network and passes, slowly and differently in CI.
 
 function set_up_before_script() {
-  TEST_ENV_FILE="tests/acceptance/fixtures/.env.default"
   FIXTURE="tests/acceptance/fixtures/test_bashunit_sandbox.sh"
 }
 
@@ -21,7 +20,7 @@ function set_up() {
 
 function run_fixture() { # $1 = extra flags, $2 = filter
   # shellcheck disable=SC2086
-  PATH="$PROBE_DIR:$PATH" NO_COLOR=1 ./bashunit --no-parallel --env "$TEST_ENV_FILE" $1 \
+  PATH="$PROBE_DIR:$PATH" NO_COLOR=1 run_bashunit --no-parallel $1 \
     --filter "$2" "$FIXTURE" 2>&1 || true
 }
 
@@ -50,6 +49,36 @@ function test_an_allowed_command_passes_under_sandbox() {
   assert_contains "1 passed" "$output"
 }
 
+# They need ls, diff and jq, which are not in the list of allowed commands.
+function test_assertions_work_under_sandbox() {
+  local dir output
+  dir="$(bashunit::temp_dir)"
+  cat >"$dir/a_test.sh" <<'TEST'
+function test_folder() {
+  local folder
+  folder="$(bashunit::temp_dir)"
+  assert_is_directory_empty "$folder"
+  : >"$folder/file"
+  assert_is_directory_not_empty "$folder"
+  assert_files_equals "$folder/file" "$folder/file"
+}
+function test_json() { assert_json_equals '{"a":1}' '{ "a": 1 }'; }
+function test_full_folder() {
+  local folder
+  folder="$(bashunit::temp_dir)"
+  : >"$folder/file"
+  assert_is_directory_empty "$folder"
+}
+TEST
+
+  output=$(NO_COLOR=1 run_bashunit --no-parallel --sandbox "$dir/a_test.sh" 2>&1) || true
+
+  assert_contains "✓ Passed: Folder" "$output"
+  assert_contains "✗ Failed: Full folder" "$output"
+  assert_not_contains "✗ Failed: Json" "$output"
+  assert_not_contains "Sandbox:" "$output"
+}
+
 function test_builtins_are_unaffected_by_the_sandbox() {
   local output
   output=$(run_fixture "--sandbox" "test_sandbox_uses_builtins_only")
@@ -75,7 +104,7 @@ function test_without_the_flag_the_command_runs_for_real() {
 
 function test_the_sandbox_holds_under_parallel() {
   local output
-  output=$(PATH="$PROBE_DIR:$PATH" NO_COLOR=1 ./bashunit --parallel --env "$TEST_ENV_FILE" \
+  output=$(PATH="$PROBE_DIR:$PATH" NO_COLOR=1 run_bashunit --parallel \
     --sandbox --filter "test_sandbox_calls_an_unmocked_command" "$FIXTURE" 2>&1 || true)
 
   assert_contains "1 failed" "$output"
@@ -86,7 +115,7 @@ function test_the_sandbox_holds_under_parallel() {
 # use assertions, temp files, snapshots and hooks.
 function test_the_framework_is_not_sandboxed_against_itself() {
   local output
-  output=$(NO_COLOR=1 ./bashunit --no-parallel --env "$TEST_ENV_FILE" --sandbox \
+  output=$(NO_COLOR=1 run_bashunit --no-parallel --sandbox \
     tests/acceptance/fixtures/test_bashunit_when_a_test_passes.sh 2>&1 || true)
 
   assert_contains "4 passed" "$output"
@@ -96,7 +125,7 @@ function test_the_framework_is_not_sandboxed_against_itself() {
 function test_an_invalid_sandbox_allow_value_is_rejected() {
   local ec=0
   local output
-  output=$(NO_COLOR=1 ./bashunit --no-parallel --env "$TEST_ENV_FILE" --sandbox \
+  output=$(NO_COLOR=1 run_bashunit --no-parallel --sandbox \
     --sandbox-allow "curl;rm -rf" "$FIXTURE" 2>&1) || ec=$?
 
   assert_general_error "" "" "$ec"
@@ -136,4 +165,22 @@ function test_an_absolute_path_bypasses_the_sandbox_as_documented() {
 
   assert_contains "1 passed" "$output"
   assert_contains "the real command ran" "$(cat "$PROBE_LOG")"
+}
+
+# Every parallel test forks with the same counter, so the counter alone named one
+# file for all of them and the blocked command of one test failed another.
+function test_each_parallel_test_has_its_own_violation_file() {
+  local names
+  names=$(
+    _BASHUNIT_SANDBOX_DIR="$(bashunit::temp_dir)"
+    for ordinal in 1 2; do
+      (
+        _BASHUNIT_RUNNER_RESULT_ORDINAL=$ordinal
+        BASHUNIT_SANDBOX=true bashunit::sandbox::begin_test
+        echo "$_BASHUNIT_SANDBOX_VIOLATION_FILE"
+      )
+    done
+  )
+
+  assert_same 2 "$(printf '%s\n' "$names" | sort -u | grep -c violation)"
 }

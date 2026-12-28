@@ -32,7 +32,8 @@ function test_sequential_body_can_read_its_controlling_terminal() {
     printf '%s\n' '  local actual' '  IFS= read -r actual </dev/tty' '  assert_same entered "$actual"' '}'
   } >"$fixture"
 
-  output=$(python3 - "$PWD/bashunit" "$fixture" "$dir/body" <<'PY'
+  # Bash 3.0 cannot parse a here-document with quotes inside $( ).
+  cat >"$dir/terminal.py" <<'PY'
 import errno
 import os
 import pty
@@ -57,7 +58,7 @@ try:
         if not input_sent and os.path.isfile(sys.argv[3]) and os.path.getsize(sys.argv[3]) > 0:
             os.write(terminal, b"entered\n")
             input_sent = True
-            deadline = time.monotonic() + 5
+            deadline = time.monotonic() + 30
             timings["input"] = round(time.monotonic() - started, 3)
         readable, _, _ = select.select([terminal], [], [], 0.05)
         if readable:
@@ -121,7 +122,7 @@ if os.WIFEXITED(status):
     sys.exit(os.WEXITSTATUS(status))
 sys.exit(128 + os.WTERMSIG(status))
 PY
-  ) || status=$?
+  output=$(python3 "$dir/terminal.py" "$PWD/bashunit" "$fixture" "$dir/body") || status=$?
 
   if [ "$status" -ne 0 ]; then printf '%s\n' "$output" >&2; fi
   assert_successful_code "" "" "$status"
@@ -166,7 +167,7 @@ function test_parallel_files_without_test_workers_keep_their_results_separate() 
     } >"$dir/${name}_test.sh"
   done
 
-  output=$(./bashunit --parallel --jobs 2 --no-color --env tests/acceptance/fixtures/.env.default \
+  output=$(run_bashunit --parallel --jobs 2 --no-color \
     "$dir" 2>&1) || status=$?
 
   assert_same 1 "$status"
@@ -190,7 +191,7 @@ function test_failed_capture_open_does_not_reuse_a_previous_result() {
     printf 'function %s() {\n  : >"%s/body"\n  assert_same expected actual\n}\n' test_b_capture_body "$dir"
   } >"$fixture"
 
-  output=$(./bashunit --no-parallel --no-color --env tests/acceptance/fixtures/.env.default \
+  output=$(run_bashunit --no-parallel --no-color \
     "$fixture" 2>&1) || status=$?
 
   assert_same 1 "$status"
@@ -209,7 +210,7 @@ function test_failed_capture_open_reports_an_error_without_running_the_body() {
     printf 'function %s() {\n  : >"%s/body"\n  assert_true true\n}\n' test_blocked_capture_body "$dir"
   } >"$fixture"
 
-  output=$(./bashunit --no-parallel --no-color --env tests/acceptance/fixtures/.env.default \
+  output=$(run_bashunit --no-parallel --no-color \
     "$fixture" 2>&1) || status=$?
 
   assert_same 1 "$status"

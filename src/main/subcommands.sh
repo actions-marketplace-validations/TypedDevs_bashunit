@@ -43,15 +43,7 @@ function bashunit::main::cmd_doc() {
         exit 1
       fi
     else
-      # Two ways this never returns: a syntax error makes `source` return
-      # non-zero, which ends the shell because `set -e` is active here, and a
-      # bare `exit` in the file ends it regardless. Either way nothing below
-      # runs, so the marker is what the EXIT trap reports when it was never
-      # cleared (#1181).
-      _BASHUNIT_LOADING_BOOTSTRAP="$boot_file"
-      # shellcheck disable=SC1090,SC2086
-      source "$boot_file" ${BASHUNIT_BOOTSTRAP_ARGS:-}
-      _BASHUNIT_LOADING_BOOTSTRAP=""
+      bashunit::main::run_bootstrap "$boot_file" ""
     fi
   fi
 
@@ -65,16 +57,17 @@ function bashunit::main::cmd_doc() {
     exit 0
   fi
 
-  # Mirrors the --custom branch above: an empty answer to a lookup is
-  # indistinguishable from a broken install (#1201). Emptiness is decided here
-  # rather than by a non-zero return from print_asserts, whose status is part
-  # of its contract -- under `set -e` a capturing caller would abort instead.
+  # Decide empty lookup results here. print_asserts keeps its existing return
+  # contract so a set -e caller capturing its output can handle an empty answer.
   local rendered
   rendered=$(bashunit::doc::print_asserts "$filter")
   if [ -n "$rendered" ]; then
     printf '%s\n' "$rendered"
   elif [ -z "$_BASHUNIT_DOC_CUSTOM_FNS_OUT" ]; then
-    printf "No assertion matches '%s'.\n" "$filter"
+    local closest end="."
+    closest=$(bashunit::suggest::closest_assertion "$filter")
+    [ -z "$closest" ] || end=", did you mean '$closest'?"
+    printf "No assertion matches '%s'%s\n" "$filter" "$end"
     printf 'Run `bashunit doc` without a filter to list them all.\n'
   fi
 
@@ -106,6 +99,7 @@ function bashunit::main::cmd_init() {
 #############################
 function bashunit::main::cmd_watch() {
   local path=""
+  local id_path=""
   local -a extra_args=()
 
   while [ $# -gt 0 ]; do
@@ -119,6 +113,10 @@ function bashunit::main::cmd_watch() {
       # value falls to the positional branch below and becomes the watched path.
       extra_args[${#extra_args[@]}]="$1"
       if bashunit::main::option_takes_value "$1"; then
+        if [ "$1" = --id ]; then
+          id_path=${2:-}
+          id_path=${id_path%::*}
+        fi
         shift || true
         if [ $# -gt 0 ]; then
           extra_args[${#extra_args[@]}]="$1"
@@ -126,6 +124,7 @@ function bashunit::main::cmd_watch() {
       fi
       ;;
     *)
+      bashunit::watch::add_path "$1"
       if [ -z "$path" ]; then
         path="$1"
       else
@@ -136,7 +135,7 @@ function bashunit::main::cmd_watch() {
     shift || true
   done
 
-  [ -z "$path" ] && path="."
+  [ -z "$path" ] && path="${id_path:-.}"
 
   bashunit::watch::run "$path" "${extra_args[@]+"${extra_args[@]}"}"
 }
